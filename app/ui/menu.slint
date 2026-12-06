@@ -1,0 +1,327 @@
+// アプリが自分で作るメニュー（「…」、パンくずの ›・«、プログラムから開く、ペインの見出し・お気に入りの右クリック）。
+// OS のメニューの代わりにパネルの中に描き、テーマの色・フォントに合わせる。
+// シェルのメニュー（一覧の右クリック、新規作成、送る）は OS のまま。
+//
+// - 中身と選んだあとの処理は Rust 側（src/app/menu.rs）。行の位置（y）も Rust 側で決める
+// - パネルのウィンドウの中に描くので、パネルの外へははみ出さない（収まらなければ内側へずらし、長ければスクロール）
+
+import { Palette } from "std-widgets.slint";
+import { Look, Glyph } from "common.slint";
+
+export struct MenuRow {
+    label: string,
+    bold: bool,
+    icon: image,
+    /// アイコンの代わりに出す記号（Segoe Fluent Icons。空なら icon）
+    glyph: string,
+    sep: bool,
+    /// サブメニューを持つ（乗せる・→ で開く）
+    sub: bool,
+    /// 「›」を出すが、押すと別のメニュー（シェルの「新規作成」等）を出す
+    arrow: bool,
+    disabled: bool,
+    /// メニューの中の縦の位置
+    y: length,
+}
+
+export global MenuApi {
+    in-out property <bool> shown;
+    /// 出した回数（出したままで中身を入れ替えたときに、フォーカス・スクロール等を初めの状態に戻す）
+    in property <int> serial;
+    /// 出す位置（パネルの中の座標）
+    in property <length> ax;
+    in property <length> ay;
+    in property <[MenuRow]> rows;
+    in property <length> content-h;
+    in property <bool> icons;
+    /// 開いているサブメニュー（親の行の番号。-1 なら無し）と、その中身
+    in-out property <int> sub-of: -1;
+    in property <[MenuRow]> sub-rows;
+    in property <length> sub-h;
+    in property <bool> sub-icons;
+    /// 選んでいる行（マウスが乗っている・キーで動かした行）と、サブメニューの側にいるか
+    in-out property <int> cur: -1;
+    in-out property <int> sub-cur: -1;
+    in-out property <bool> in-sub;
+    /// 選んだ（行、サブメニューの中の番号か -1、その行の右上の位置）
+    callback pick(int, int, length, length);
+    /// サブメニューを開く（行の番号）
+    callback open-sub(int);
+    callback dismiss();
+    /// from から delta の向きに、選べる次の行（区切り線と押せない行は飛ばす）。無ければ from
+    pure callback step(bool, int, int) -> int;
+}
+
+component MenuItemView inherits Rectangle {
+    in property <MenuRow> item;
+    in property <bool> icons;
+    in property <bool> current;
+    callback hovered();
+    callback activated();
+    height: root.item.sep ? 9px : 30px;
+    if root.item.sep: Rectangle {
+        x: 10px;
+        y: 4px;
+        width: parent.width - 20px;
+        height: 1px;
+        background: Palette.border;
+    }
+    if !root.item.sep: Rectangle {
+        x: 4px;
+        width: parent.width - 8px;
+        border-radius: 4px;
+        background: root.current && !root.item.disabled ? Look.selected-fill : transparent;
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 8px;
+            spacing: 10px;
+            if root.icons: VerticalLayout {
+                alignment: center;
+                if root.item.glyph == "": Image { source: root.item.icon; width: 16px; height: 16px; }
+                if root.item.glyph != "": Glyph { text: root.item.glyph; width: 16px; height: 16px; opacity: root.item.disabled ? 0.4 : 1; }
+            }
+            Text {
+                text: root.item.label;
+                vertical-alignment: center;
+                font-weight: root.item.bold ? 700 : 400;
+                color: Palette.foreground;
+                opacity: root.item.disabled ? 0.4 : 1;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            if root.item.sub || root.item.arrow: Glyph {
+                text: "\u{E76C}";
+                font-size: 10px;
+                width: 12px;
+                opacity: root.item.disabled ? 0.4 : 0.8;
+            }
+        }
+        TouchArea {
+            enabled: !root.item.disabled;
+            changed has-hover => {
+                if self.has-hover {
+                    root.hovered();
+                }
+            }
+            clicked => { root.activated(); }
+        }
+    }
+}
+
+export component MenuLayer inherits Rectangle {
+    // 文字の幅を測るための見えない並び（Slint は文字の幅を直接測れない）
+    Rectangle {
+        visible: false;
+        x: 0px;
+        y: 0px;
+        width: 0px;
+        height: 0px;
+        main-measure := VerticalLayout {
+            for r in MenuApi.rows: Text { text: r.label; font-weight: r.bold ? 700 : 400; }
+        }
+        sub-measure := VerticalLayout {
+            for r in MenuApi.sub-rows: Text { text: r.label; font-weight: r.bold ? 700 : 400; }
+        }
+    }
+
+    // 余白: 左右 4px + 行の内側 10px・8px + アイコン（16px と間 10px）+「›」（12px と間 10px）
+    property <length> w: max(180px, min(min(520px, root.width - 8px), main-measure.preferred-width + (MenuApi.icons ? 26px : 0px) + 56px));
+    // 縦: 出す位置の下に収まればそのまま。収まらないときは、下に十分な広さ（240px）があれば下の広さでスクロールし、
+    // 無ければ上へずらす（出した位置のボタン等を隠しにくいように）
+    property <length> below: root.height - 4px - MenuApi.ay;
+    property <length> h: min(MenuApi.content-h + 8px, root.below >= 240px ? root.below : root.height - 8px);
+    property <length> mx: max(4px, min(MenuApi.ax, root.width - root.w - 4px));
+    property <length> my: root.h <= root.below ? MenuApi.ay : max(4px, root.height - 4px - root.h);
+    property <length> sw: max(160px, min(min(520px, root.width - 8px), sub-measure.preferred-width + (MenuApi.sub-icons ? 26px : 0px) + 56px));
+    property <length> sh: min(MenuApi.sub-h + 8px, root.height - 8px);
+    // サブメニューは親の行の右（入らなければ左）に、行の高さをそろえて出す
+    property <length> parent-y: MenuApi.sub-of >= 0 ? root.my + 4px + MenuApi.rows[MenuApi.sub-of].y + main-list.content-y - 4px : 0px;
+    property <length> sx: root.mx + root.w - 4px + root.sw <= root.width - 4px ? root.mx + root.w - 4px : max(4px, root.mx - root.sw + 4px);
+    property <length> sy: max(4px, min(root.parent-y, root.height - 4px - root.sh));
+    // マウスが乗った行。少し止まってから、サブメニューを開く・閉じる（斜めに動かしたときにすぐ閉じないように）
+    property <int> pending: -1;
+
+    // メニューの外を押したら閉じる
+    TouchArea {
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down {
+                MenuApi.dismiss();
+            }
+        }
+        scroll-event(e) => { accept }
+    }
+
+    Timer {
+        interval: 300ms;
+        running: root.pending >= 0 && root.pending != MenuApi.sub-of;
+        triggered => { root.settle(); }
+    }
+
+    function settle() {
+        if root.pending >= 0 && root.pending < MenuApi.rows.length && MenuApi.rows[root.pending].sub {
+            MenuApi.open-sub(root.pending);
+        } else {
+            root.close-sub();
+        }
+        root.pending = -1;
+    }
+
+    // サブメニューを閉じる（Rust 側の覚えもそろえる）
+    function close-sub() {
+        MenuApi.open-sub(-1);
+        MenuApi.in-sub = false;
+    }
+
+    // サブメニューを開いて、その中へ移る（キー操作）
+    function enter-sub(i: int) {
+        MenuApi.open-sub(i);
+        if MenuApi.sub-of >= 0 {
+            MenuApi.in-sub = true;
+            MenuApi.sub-cur = MenuApi.step(true, -1, 1);
+        }
+    }
+
+    // 中身を入れ替えて出し直したとき
+    property <int> serial: MenuApi.serial;
+    changed serial => {
+        root.pending = -1;
+        main-list.content-y = 0px;
+        keys.focus();
+    }
+
+    function activate(i: int) {
+        if MenuApi.rows[i].sub {
+            MenuApi.open-sub(i);
+        } else {
+            MenuApi.pick(i, -1, root.mx + root.w - 4px, root.my + 4px + MenuApi.rows[i].y + main-list.content-y);
+        }
+    }
+
+    // キーで動かした行が見えるようにスクロールする
+    function reveal(i: int) {
+        if i < 0 {
+            return;
+        }
+        if MenuApi.rows[i].y + main-list.content-y < 0px {
+            main-list.content-y = -MenuApi.rows[i].y;
+        } else if MenuApi.rows[i].y + 30px + main-list.content-y > main-list.height {
+            main-list.content-y = main-list.height - MenuApi.rows[i].y - 30px;
+        }
+    }
+
+    keys := FocusScope {
+        init => { self.focus(); }
+        key-pressed(ev) => {
+            // キーで動かしたら、マウスが乗っていた行での開閉の予約はやめる
+            root.pending = -1;
+            if ev.text == Key.Escape {
+                if MenuApi.in-sub || MenuApi.sub-of >= 0 {
+                    root.close-sub();
+                } else {
+                    MenuApi.dismiss();
+                }
+            } else if ev.text == Key.DownArrow || ev.text == Key.UpArrow {
+                if MenuApi.in-sub {
+                    MenuApi.sub-cur = MenuApi.step(true, MenuApi.sub-cur, ev.text == Key.DownArrow ? 1 : -1);
+                } else {
+                    MenuApi.cur = MenuApi.step(false, MenuApi.cur, ev.text == Key.DownArrow ? 1 : -1);
+                    root.reveal(MenuApi.cur);
+                }
+            } else if ev.text == Key.RightArrow {
+                if !MenuApi.in-sub && MenuApi.cur >= 0 && MenuApi.rows[MenuApi.cur].sub {
+                    root.enter-sub(MenuApi.cur);
+                }
+            } else if ev.text == Key.LeftArrow {
+                if MenuApi.in-sub {
+                    root.close-sub();
+                }
+            } else if ev.text == Key.Return || ev.text == " " {
+                if MenuApi.in-sub && MenuApi.sub-cur >= 0 {
+                    MenuApi.pick(MenuApi.sub-of, MenuApi.sub-cur, 0px, 0px);
+                } else if !MenuApi.in-sub && MenuApi.cur >= 0 {
+                    if MenuApi.rows[MenuApi.cur].sub {
+                        root.enter-sub(MenuApi.cur);
+                    } else {
+                        root.activate(MenuApi.cur);
+                    }
+                }
+            }
+            // 下の一覧へキーを渡さない
+            accept
+        }
+    }
+
+    Rectangle {
+        x: root.mx;
+        y: root.my;
+        width: root.w;
+        height: root.h;
+        background: Palette.background;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Palette.border;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: #0007;
+        clip: true;
+        // 行の無い所（上下の余白）を押しても閉じない
+        TouchArea { }
+        main-list := Flickable {
+            x: 0px;
+            y: 4px;
+            width: parent.width;
+            height: parent.height - 8px;
+            content-height: MenuApi.content-h;
+            for r[i] in MenuApi.rows: MenuItemView {
+                x: 0px;
+                y: r.y;
+                width: main-list.width;
+                item: r;
+                icons: MenuApi.icons;
+                current: MenuApi.sub-of == i || (!MenuApi.in-sub && MenuApi.cur == i);
+                hovered => {
+                    MenuApi.cur = i;
+                    MenuApi.in-sub = false;
+                    root.pending = i;
+                }
+                activated => { root.activate(i); }
+            }
+        }
+    }
+
+    if MenuApi.sub-of >= 0: Rectangle {
+        x: root.sx;
+        y: root.sy;
+        width: root.sw;
+        height: root.sh;
+        background: Palette.background;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Palette.border;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: #0007;
+        clip: true;
+        TouchArea { }
+        sub-list := Flickable {
+            x: 0px;
+            y: 4px;
+            width: parent.width;
+            height: parent.height - 8px;
+            content-height: MenuApi.sub-h;
+            for r[j] in MenuApi.sub-rows: MenuItemView {
+                x: 0px;
+                y: r.y;
+                width: sub-list.width;
+                item: r;
+                icons: MenuApi.sub-icons;
+                current: MenuApi.in-sub && MenuApi.sub-cur == j;
+                hovered => {
+                    MenuApi.sub-cur = j;
+                    MenuApi.in-sub = true;
+                    // サブメニューの中にいる間は閉じない
+                    root.pending = MenuApi.sub-of;
+                }
+                activated => { MenuApi.pick(MenuApi.sub-of, j, 0px, 0px); }
+            }
+        }
+    }
+}

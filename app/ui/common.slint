@@ -1,0 +1,162 @@
+// 共通の部品と見た目の設定（モック mock/ui/common.slint と同じもの）
+import { Palette } from "std-widgets.slint";
+
+export global Look {
+    // 行の高さ（標準／コンパクト）
+    in-out property <bool> compact: false;
+    out property <length> row-height: compact ? 24px : 30px;
+    out property <length> tree-row-height: compact ? 22px : 28px;
+    // アイコン表示の一覧の左右の余白
+    out property <length> tile-margin: 6px;
+    out property <color> folder: #e8b84a;
+    out property <color> drop: #e8912d;
+    // 日付・サイズなど補助的な文字。ダークでも読めるよう薄くしすぎない
+    out property <float> secondary: 0.8;
+    // 選択・現在地・ホバーの表現はすべての一覧で共通（薄い面＋左端のアクセント色の線）
+    out property <brush> selected-fill: Palette.foreground.with-alpha(0.10);
+    out property <brush> hover-fill: Palette.foreground.with-alpha(0.05);
+    // テーマがカスタムのときの領域ごとの背景色（Rust 側で入れる。透明なら既定の色）
+    /// 画面の文字のフォント（空なら既定）
+    in property <string> font-family;
+    in property <color> panel-color: transparent;
+    in property <color> pane-color: transparent;
+    in property <color> sidebar-color: transparent;
+    in property <color> bar-color: transparent;
+    out property <brush> panel-bg: panel-color.alpha > 0 ? panel-color : Palette.background;
+    out property <brush> pane-bg: pane-color.alpha > 0 ? pane-color : Palette.background;
+    out property <brush> sidebar-bg: sidebar-color.alpha > 0 ? sidebar-color : transparent;
+    out property <brush> bar-bg: bar-color.alpha > 0 ? bar-color : transparent;
+}
+
+// Windows 11 のアイコンフォント（Segoe Fluent Icons）の 1 文字
+export component Glyph inherits Text {
+    font-family: "Segoe Fluent Icons";
+    font-size: 14px;
+    color: Palette.foreground;
+    horizontal-alignment: center;
+    vertical-alignment: center;
+}
+
+// 一覧の 1 行の背景。選択中は薄い面と、左端にアクセント色の縦線
+// weak は「同じ現在地を別の場所でも示す」ときの控えめな表現（面は塗らず縦線だけ）
+export component RowBackground inherits Rectangle {
+    in property <bool> selected;
+    in property <bool> hover;
+    in property <bool> weak;
+    border-radius: 4px;
+    background: root.selected && !root.weak ? Look.selected-fill : root.hover ? Look.hover-fill : transparent;
+    if root.selected: Rectangle {
+        x: 0px;
+        y: (parent.height - self.height) / 2;
+        width: 3px;
+        height: min(16px, parent.height - 8px);
+        border-radius: 1.5px;
+        background: Palette.accent-background;
+    }
+}
+
+export component ToolButton inherits Rectangle {
+    in property <string> glyph;
+    /// 画像のアイコン（あれば glyph の代わりに出す）
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> checked;
+    in property <length> glyph-size: 14px;
+    // マウスを乗せたときに出す説明（アイコンだけのボタン向け）
+    in property <string> tip;
+    callback clicked();
+    min-width: 32px;
+    height: 30px;
+    border-radius: 4px;
+    background: root.checked ? Look.selected-fill
+        : ta.pressed ? Palette.foreground.with-alpha(0.12)
+        : ta.has-hover && root.enabled ? Look.hover-fill : transparent;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 6px;
+        alignment: center;
+        if root.icon.width == 0: Glyph {
+            text: root.glyph;
+            font-size: root.glyph-size;
+            opacity: root.enabled ? 1 : 0.35;
+            color: root.checked ? Palette.accent-background : Palette.foreground;
+        }
+        if root.icon.width > 0: Image {
+            source: root.icon;
+            width: 16px;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
+            opacity: root.enabled ? 1 : 0.35;
+        }
+        if root.label != "": Text {
+            text: root.label;
+            vertical-alignment: center;
+            color: Palette.foreground;
+            opacity: root.enabled ? 1 : 0.35;
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+// 縦の区切り線
+export component VSep inherits Rectangle {
+    width: 1px;
+    height: 18px;
+    background: Palette.border;
+}
+
+// 開閉できるセクション見出し（サイドバー用）。右端に操作のボタン（action-glyph）を置ける
+export component SectionHeader inherits Rectangle {
+    in property <string> title;
+    in-out property <bool> expanded: true;
+    in property <string> action-glyph;
+    in property <string> action-tip;
+    callback action();
+    /// 見出しを押して開閉した
+    callback toggled(bool);
+    height: 28px;
+    border-radius: 4px;
+    background: hta.has-hover ? Look.hover-fill : transparent;
+    // 右端のボタンが押せるよう、当たり判定を先に置く
+    hta := TouchArea {
+        clicked => {
+            root.expanded = !root.expanded;
+            root.toggled(root.expanded);
+        }
+    }
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 2px;
+        spacing: 4px;
+        Glyph {
+            width: 14px;
+            text: root.expanded ? "\u{E70D}" : "\u{E76C}";
+            font-size: 9px;
+            opacity: 0.7;
+        }
+        Text {
+            text: root.title;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+            color: Palette.foreground;
+            opacity: Look.secondary;
+            horizontal-stretch: 1;
+        }
+        if root.action-glyph != "": ToolButton {
+            glyph: root.action-glyph;
+            glyph-size: 12px;
+            tip: root.action-tip;
+            height: 24px;
+            min-width: 26px;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.action(); }
+        }
+    }
+}

@@ -1,0 +1,1111 @@
+// 設定画面（パネルの中に重ねて出す）。左に分類、右に項目カード、下に OK／キャンセル（モック mock/ui/settings.slint）。
+// 変更はすぐ画面へ反映し、OK で保存、キャンセルで元に戻す。値は SettingsApi（global）に置き、Rust 側と読み書きする
+import { AboutSlint, Button, CheckBox, ComboBox, LineEdit, ScrollView, Slider, SpinBox, Switch, Palette } from "std-widgets.slint";
+import { Glyph, ToolButton, Look } from "common.slint";
+
+/// 設定画面で扱う値（Rust 側で AppSettings と相互に変換する）
+export struct SettingsData {
+    // 全般（theme: テーマの一覧の番号。ビルトインのあとにカスタムテーマが並ぶ）
+    theme: int,
+    // 選んでいるテーマの名前・下地（0=ライト、1=ダーク）・色。カスタムテーマのときに編集する
+    t-name: string,
+    t-base: int,
+    t-panel: color,
+    t-pane: color,
+    t-side: color,
+    t-bar: color,
+    t-accent: color,
+    t-trigger: color,
+    // フォント（SettingsApi.fonts の番号。0 は既定）
+    t-font: int,
+    t-highlight: bool,
+    t-idle-alpha: int,
+    t-hover-alpha: int,
+    autostart: bool,
+    restore-panes: bool,
+    notifications: bool,
+    check-updates: bool,
+    // パネル
+    edge: int,
+    width-percent: float,
+    height-percent: float,
+    arrange: int,
+    new-pane: int,
+    new-pane-path: string,
+    col-date: bool,
+    col-kind: bool,
+    col-size: bool,
+    /// 既定の表示（0＝詳細、1＝アイコン）
+    view-mode: int,
+    /// アイコン表示の大きさ（0＝小、1＝中、2＝大、3＝特大）
+    icon-size: int,
+    open-ms: int,
+    close-ms: int,
+    show-search: bool,
+    // 開き方・閉じ方
+    trigger-enabled: bool,
+    trigger-mode: int,
+    dwell-ms: int,
+    thickness: int,
+    length-percent: int,
+    all-monitors: bool,
+    suppress-full: bool,
+    hotkey: string,
+    pause-hotkey: string,
+    pin-hotkey: string,
+    new-pane-hotkey: string,
+    new-window-hotkey: string,
+    hide-click: bool,
+    hide-leave: bool,
+    hide-delay: int,
+    // サイドバー
+    show-favs: bool,
+    favs-width: int,
+    tree-open: bool,
+    group-color: color,
+    wrap-names: bool,
+    // ファイルピッカー
+    file-picker: bool,
+}
+
+/// テーマの一覧の 1 つ（見本に使う色）
+export struct ThemeItem {
+    name: string,
+    custom: bool,
+    dark: bool,
+    panel: color,
+    pane: color,
+    side: color,
+    bar: color,
+    accent: color,
+    trigger: color,
+    font: string,
+}
+
+/// お気に入りの色の印とラベル
+export struct TagItem {
+    color: color,
+    name: string,
+    label: string,
+}
+
+/// コマンドバーの構成の 1 行。枠（place: 0=バー、1=… の中、2=表示しない）の見出しか、区切り線か、ボタン
+export struct CmdItem {
+    /// 枠の見出し（empty: 枠の中に何も無い）
+    header: bool,
+    empty: bool,
+    sep: bool,
+    glyph: string,
+    label: string,
+    place: int,
+    /// 枠の最後の行
+    last: bool,
+}
+
+export global SettingsApi {
+    in-out property <SettingsData> data;
+    /// 既定値（既定から変わった項目に印を付けるために比べる）
+    in property <SettingsData> orig;
+    /// 色の印のラベル・コマンドバーの構成が、既定値と違うか
+    in property <bool> tags-changed;
+    in property <bool> cmds-changed;
+    in-out property <int> page;
+    in property <[TagItem]> tags;
+    in property <[CmdItem]> cmds;
+    /// テーマの一覧（ビルトインが preset-count 個、そのあとにカスタムテーマ）
+    in property <[ThemeItem]> themes;
+    in property <int> preset-count;
+    /// カスタムテーマで選べるフォント（先頭は既定）
+    in property <[string]> fonts;
+    /// 画面の下に出すお知らせ（ホットキーを登録できなかった等）。message-ok なら失敗ではない知らせ
+    in property <string> message;
+    in property <bool> message-ok;
+    in property <string> version;
+    /// アップデートの状態（空なら出さない）、更新できる版（無ければ空）、確認・ダウンロード中か
+    in property <string> update-status;
+    in property <string> update-version;
+    in property <bool> update-busy;
+    in property <string> settings-path;
+    /// 値が変わった（すぐ反映する）
+    callback changed();
+    callback ok();
+    callback cancel();
+    /// すべての項目を既定値に戻す（お気に入り・ペイン・ツリーの開閉は残す）
+    callback reset();
+    /// 色を選ぶ（1=グループの既定色、2〜7=カスタムテーマのアクセント・パネル全体・ペイン・サイドバー・コマンドバー・トリガー領域）
+    callback pick-color(int);
+    /// 16 進数の欄に入力した色（番号は pick-color と同じ。読めなければ何もしない）
+    callback hex-color(int, string);
+    /// 色の 16 進数の書き方（"#RRGGBB"）
+    pure callback hex-of(color) -> string;
+    /// テーマを選ぶ（一覧の番号）、カスタムテーマを作る（今のテーマの写し）・消す・書き出す・読み込む
+    callback theme-select(int);
+    callback theme-new();
+    callback theme-delete();
+    callback theme-export();
+    callback theme-import();
+    /// 設定の書き出し・読み込み（0=設定画面の項目、1=お気に入り、2=前回のペイン構成）
+    callback data-export(int);
+    callback data-import(int);
+    /// ホットキーの欄（0=開閉、1=一時停止）に入力中か、キーが押された、解除
+    callback hotkey-focus(bool);
+    callback hotkey-key(int);
+    callback hotkey-clear(int);
+    callback open-settings-folder();
+    callback check-update();
+    callback apply-update();
+    callback tag-edited(int, string);
+    /// 一覧（枠の見出しを含む 1 列）の from の行を to の行の前へ移す
+    callback cmd-move(int, int);
+    callback cmd-add-sep();
+    callback cmd-remove(int);
+    callback cmd-reset();
+}
+
+component NavItem inherits Rectangle {
+    in property <string> glyph;
+    in property <string> label;
+    in property <bool> selected;
+    /// この分類の中に、既定から変わった項目がある（右端に丸を出す）
+    in property <bool> changed;
+    callback clicked();
+    height: 36px;
+    border-radius: 4px;
+    background: root.selected ? Palette.alternate-background : ta.has-hover ? Palette.alternate-background.with-alpha(0.5) : transparent;
+    if root.selected: Rectangle {
+        x: 0px;
+        y: 10px;
+        width: 3px;
+        height: 16px;
+        border-radius: 1.5px;
+        background: Palette.accent-background;
+    }
+    HorizontalLayout {
+        padding-left: 14px;
+        spacing: 12px;
+        Glyph { width: 18px; text: root.glyph; font-size: 15px; }
+        Text { text: root.label; vertical-alignment: center; color: Palette.foreground; horizontal-stretch: 1; overflow: elide; }
+        Rectangle {
+            width: 20px;
+            if root.changed: Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: Palette.accent-background;
+            }
+        }
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+// 1 項目ぶんのカード（見出し・説明・右側に操作部品）
+// changed: 既定値から変わっている（枠と左端の線をアクセント色にし、見出しに「変更」と添える）
+component SettingCard inherits Rectangle {
+    in property <string> title;
+    in property <string> description;
+    in property <bool> changed;
+    min-height: 62px;
+    border-radius: 6px;
+    background: Palette.alternate-background.with-alpha(0.45);
+    border-width: 1px;
+    border-color: root.changed ? Palette.accent-background : Palette.border.with-alpha(0.6);
+    if root.changed: Rectangle {
+        x: 0px;
+        y: 12px;
+        width: 3px;
+        height: parent.height - 24px;
+        border-radius: 1.5px;
+        background: Palette.accent-background;
+    }
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 16px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            min-width: 120px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: root.title; color: Palette.foreground; wrap: word-wrap; horizontal-stretch: 0; }
+                if root.changed: Rectangle {
+                    width: changed-text.preferred-width + 12px;
+                    height: 18px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 9px;
+                    background: Palette.accent-background;
+                    changed-text := Text { text: "変更"; font-size: 11px; color: Palette.accent-foreground; vertical-alignment: center; horizontal-alignment: center; }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            if root.description != "": Text { text: root.description; font-size: 12px; color: Palette.foreground; opacity: 0.6; wrap: word-wrap; }
+        }
+        HorizontalLayout {
+            alignment: end;
+            @children
+        }
+    }
+}
+
+component Heading inherits Text {
+    font-size: 14px;
+    font-weight: 600;
+    color: Palette.foreground;
+}
+
+// 色の見本。押すと色を選ぶ画面を出す
+component Swatch inherits Rectangle {
+    in property <brush> value;
+    callback clicked();
+    width: 32px;
+    height: 32px;
+    border-radius: 4px;
+    background: root.value;
+    border-width: 1px;
+    border-color: sta.has-hover ? Palette.accent-background : Palette.border;
+    sta := TouchArea { clicked => { root.clicked(); } }
+    Tooltip { text: @markdown("押すと色を選ぶ"); }
+}
+
+// ホットキーの欄。押してから、割り当てたいキーの組み合わせを押す（キーは Rust 側で実際のキーを調べる）
+component HotkeyBox inherits Rectangle {
+    in property <string> text;
+    in property <int> which;
+    width: 200px;
+    height: 32px;
+    border-radius: 4px;
+    background: Palette.control-background;
+    border-width: fs.has-focus ? 2px : 1px;
+    border-color: fs.has-focus ? Palette.accent-background : Palette.border;
+    TouchArea { clicked => { fs.focus(); } }
+    fs := FocusScope {
+        key-pressed(ev) => {
+            SettingsApi.hotkey-key(root.which);
+            accept
+        }
+        changed has-focus => { SettingsApi.hotkey-focus(self.has-focus); }
+    }
+    Text {
+        x: 10px;
+        width: parent.width - 20px;
+        text: fs.has-focus ? (root.text == "" ? "キーの組み合わせを押す" : root.text) : (root.text == "" ? "（未設定）" : root.text);
+        vertical-alignment: center;
+        overflow: elide;
+        color: Palette.foreground;
+        opacity: root.text == "" ? 0.6 : 1;
+    }
+}
+
+// 色の見本と、16 進数（#RRGGBB）で入れる欄
+component ColorField inherits HorizontalLayout {
+    in property <color> value;
+    in property <int> which;
+    spacing: 6px;
+    Swatch { value: root.value; clicked => { SettingsApi.pick-color(root.which); } }
+    le := LineEdit {
+        width: 100px;
+        text: SettingsApi.hex-of(root.value);
+        placeholder-text: "#RRGGBB";
+        edited(t) => { SettingsApi.hex-color(root.which, t); }
+        accepted(t) => {
+            SettingsApi.hex-color(root.which, t);
+            self.text = SettingsApi.hex-of(root.value);
+        }
+    }
+    changed value => { le.text = SettingsApi.hex-of(root.value); }
+}
+
+// テーマの見本（パネル・コマンドバー・サイドバー・ペインを縮めて描く）と名前。押すと選ぶ
+component ThemeCard inherits Rectangle {
+    in property <ThemeItem> item;
+    in property <bool> selected;
+    callback clicked();
+    property <color> fg: root.item.dark ? #ffffff : #000000;
+    border-radius: 6px;
+    background: ta.has-hover ? Palette.alternate-background : transparent;
+    border-width: root.selected ? 2px : 1px;
+    border-color: root.selected ? Palette.accent-background : Palette.border;
+    Rectangle {
+        x: 8px;
+        y: 8px;
+        width: parent.width - 16px;
+        height: parent.height - 36px;
+        border-radius: 4px;
+        clip: true;
+        background: root.item.panel;
+        border-width: 1px;
+        border-color: root.fg.with-alpha(0.15);
+        // 見出しの行
+        Rectangle { x: 6px; y: 5px; width: 30px; height: 4px; border-radius: 2px; background: root.fg.with-alpha(0.5); }
+        // コマンドバー
+        Rectangle {
+            x: 0px;
+            y: 14px;
+            width: parent.width;
+            height: 12px;
+            background: root.item.bar;
+            for n[k] in 4: Rectangle { x: 6px + k * 12px; y: 4px; width: 6px; height: 4px; border-radius: 1px; background: root.fg.with-alpha(0.45); }
+        }
+        // サイドバー
+        Rectangle {
+            x: 0px;
+            y: 26px;
+            width: 34px;
+            height: parent.height - 26px;
+            background: root.item.side;
+            for n[k] in 3: Rectangle { x: 5px; y: 6px + k * 9px; width: 22px; height: 4px; border-radius: 2px; background: root.fg.with-alpha(0.35); }
+        }
+        // ペイン（枠はアクティブなペインの色、2 行目は選んだ行）
+        Rectangle {
+            x: 38px;
+            y: 30px;
+            width: parent.width - 42px;
+            height: parent.height - 34px;
+            border-radius: 3px;
+            background: root.item.pane;
+            border-width: 1px;
+            border-color: root.item.accent;
+            for n[k] in 4: Rectangle {
+                x: 6px;
+                y: 6px + k * 9px;
+                width: parent.width * (k == 1 ? 0.55 : 0.7);
+                height: 4px;
+                border-radius: 2px;
+                background: k == 1 ? root.item.accent : root.fg.with-alpha(0.3);
+            }
+        }
+        // 画面端のトリガー領域（右端の細い帯）
+        Rectangle { x: parent.width - 3px; y: parent.height * 0.25; width: 3px; height: parent.height * 0.5; background: root.item.trigger; }
+    }
+    Text {
+        x: 10px;
+        y: parent.height - 26px;
+        width: parent.width - 20px;
+        height: 20px;
+        text: root.item.name;
+        font-family: root.item.font;
+        overflow: elide;
+        color: Palette.foreground;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+    if root.selected: Rectangle {
+        x: parent.width - 24px;
+        y: 4px;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: Palette.accent-background;
+        Glyph { text: "\u{E73E}"; font-size: 10px; color: Palette.accent-foreground; }
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+// カード（SettingCard と同じ見た目）の中に、縦に部品を並べる
+component BlockCard inherits Rectangle {
+    in property <string> title;
+    in property <string> description;
+    in property <bool> changed;
+    border-radius: 6px;
+    background: Palette.alternate-background.with-alpha(0.45);
+    border-width: 1px;
+    border-color: root.changed ? Palette.accent-background : Palette.border.with-alpha(0.6);
+    if root.changed: Rectangle {
+        x: 0px;
+        y: 12px;
+        width: 3px;
+        height: parent.height - 24px;
+        border-radius: 1.5px;
+        background: Palette.accent-background;
+    }
+    VerticalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 12px;
+        padding-bottom: 14px;
+        spacing: 10px;
+        HorizontalLayout {
+            spacing: 8px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: root.title; color: Palette.foreground; horizontal-stretch: 0; }
+                    if root.changed: Rectangle {
+                        width: badge.preferred-width + 12px;
+                        height: 18px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 9px;
+                        background: Palette.accent-background;
+                        badge := Text { text: "変更"; font-size: 11px; color: Palette.accent-foreground; vertical-alignment: center; horizontal-alignment: center; }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if root.description != "": Text { text: root.description; font-size: 12px; color: Palette.foreground; opacity: 0.6; wrap: word-wrap; }
+            }
+            @children
+        }
+    }
+}
+
+// 名前と部品を横に並べる行（BlockCard の中の項目）
+component FieldRow inherits HorizontalLayout {
+    in property <string> label;
+    spacing: 8px;
+    alignment: start;
+    Text { text: root.label; width: 110px; vertical-alignment: center; color: Palette.foreground; }
+    @children
+}
+
+component Pct inherits Text {
+    vertical-alignment: center;
+    color: Palette.foreground;
+    width: 44px;
+}
+
+// コマンドバーの構成の一覧の行の高さ
+global CmdLook {
+    out property <length> row: 40px;
+}
+
+export component SettingsView inherits Rectangle {
+    background: Palette.background;
+    border-width: 1px;
+    border-color: Palette.border;
+
+    // 下のパネルへクリックとホイールを通さない
+    TouchArea {
+        scroll-event(e) => { accept }
+    }
+
+    // ---- 既定から変わった項目の印（d: 今の値、o: 既定値）
+    property <SettingsData> d: SettingsApi.data;
+    property <SettingsData> o: SettingsApi.orig;
+    property <bool> ch-width: round(d.width-percent) != round(o.width-percent);
+    property <bool> ch-height: round(d.height-percent) != round(o.height-percent);
+    property <bool> ch-cols: d.col-date != o.col-date || d.col-kind != o.col-kind || d.col-size != o.col-size;
+    property <bool> ch-size: d.thickness != o.thickness || d.length-percent != o.length-percent;
+    property <bool> ch-new-pane: d.new-pane != o.new-pane || d.new-pane-path != o.new-pane-path;
+    property <bool> page0-changed: d.autostart != o.autostart || d.restore-panes != o.restore-panes || d.notifications != o.notifications || d.check-updates != o.check-updates;
+    property <bool> theme-changed: d.theme != o.theme;
+    // テーマの一覧の見本の大きさと並べ方
+    property <length> card-w: 150px;
+    property <length> card-h: 116px;
+    property <length> card-gap: 10px;
+    property <bool> page1-changed: d.edge != o.edge || ch-width || ch-height || d.arrange != o.arrange || ch-new-pane || ch-cols || d.view-mode != o.view-mode || d.icon-size != o.icon-size
+        || d.open-ms != o.open-ms || d.close-ms != o.close-ms || d.show-search != o.show-search;
+    property <bool> page2-changed: d.trigger-enabled != o.trigger-enabled || d.trigger-mode != o.trigger-mode || d.dwell-ms != o.dwell-ms
+        || ch-size || d.all-monitors != o.all-monitors || d.suppress-full != o.suppress-full
+        || d.hide-click != o.hide-click || d.hide-leave != o.hide-leave || d.hide-delay != o.hide-delay;
+    property <bool> page9-changed: d.hotkey != o.hotkey || d.pause-hotkey != o.pause-hotkey || d.pin-hotkey != o.pin-hotkey
+        || d.new-pane-hotkey != o.new-pane-hotkey || d.new-window-hotkey != o.new-window-hotkey;
+    property <bool> page3-changed: d.show-favs != o.show-favs || d.favs-width != o.favs-width || d.tree-open != o.tree-open
+        || d.group-color != o.group-color || SettingsApi.tags-changed || d.wrap-names != o.wrap-names;
+
+    // ---- コマンドバーの行のドラッグでの並べ替え
+    property <int> cmd-from: -1;
+    property <int> cmd-to: -1;
+    property <length> cmd-sy;
+
+    // Esc でキャンセル。開いたらフォーカスを取る（下の一覧がキー操作を受けないように）
+    keys := FocusScope {
+        init => { self.focus(); }
+        key-pressed(ev) => {
+            if ev.text == Key.Escape {
+                SettingsApi.cancel();
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            HorizontalLayout {
+                vertical-stretch: 1;
+                // 分類
+                VerticalLayout {
+                    width: 220px;
+                    padding: 8px;
+                    padding-left: 12px;
+                    spacing: 2px;
+                    Text { text: "設定"; font-size: 20px; font-weight: 600; color: Palette.foreground; height: 48px; vertical-alignment: center; }
+                    NavItem { glyph: "\u{E713}"; label: "全般"; changed: root.page0-changed; selected: SettingsApi.page == 0; clicked => { SettingsApi.page = 0; } }
+                    NavItem { glyph: "\u{E790}"; label: "テーマ"; changed: root.theme-changed; selected: SettingsApi.page == 7; clicked => { SettingsApi.page = 7; } }
+                    NavItem { glyph: "\u{E737}"; label: "パネル"; changed: root.page1-changed; selected: SettingsApi.page == 1; clicked => { SettingsApi.page = 1; } }
+                    NavItem { glyph: "\u{E8B0}"; label: "開き方・閉じ方"; changed: root.page2-changed; selected: SettingsApi.page == 2; clicked => { SettingsApi.page = 2; } }
+                        NavItem { glyph: "\u{E765}"; label: "ホットキー"; changed: root.page9-changed; selected: SettingsApi.page == 9; clicked => { SettingsApi.page = 9; } }
+                    NavItem { glyph: "\u{E734}"; label: "サイドバー"; changed: root.page3-changed; selected: SettingsApi.page == 3; clicked => { SettingsApi.page = 3; } }
+                    NavItem { glyph: "\u{E8FD}"; label: "コマンドバー"; changed: SettingsApi.cmds-changed; selected: SettingsApi.page == 4; clicked => { SettingsApi.page = 4; } }
+                    NavItem { glyph: "\u{E8E5}"; label: "ファイルピッカー"; selected: SettingsApi.page == 5; clicked => { SettingsApi.page = 5; } }
+                    NavItem { glyph: "\u{E8B5}"; label: "書き出し・読み込み"; selected: SettingsApi.page == 8; clicked => { SettingsApi.page = 8; } }
+                    Rectangle { vertical-stretch: 1; }
+                    NavItem { glyph: "\u{E946}"; label: "バージョン情報"; selected: SettingsApi.page == 6; clicked => { SettingsApi.page = 6; } }
+                }
+                Rectangle { width: 1px; background: Palette.border; }
+                // 項目
+                ScrollView {
+                    horizontal-stretch: 1;
+                    VerticalLayout {
+                        padding: 24px;
+                        padding-right: 28px;
+                        spacing: 6px;
+                        alignment: start;
+                        if SettingsApi.page == 0: VerticalLayout {
+                            spacing: 6px;
+                            Heading { text: "全般"; }
+                            SettingCard {
+                                title: "Windows の起動時に自動で起動する";
+                                changed: root.d.autostart != root.o.autostart;
+                                description: "OK を押したときに登録・解除します";
+                                Switch { checked <=> SettingsApi.data.autostart; toggled => { SettingsApi.changed(); } }
+                            }
+                            SettingCard {
+                                title: "前回のペイン構成を復元する";
+                                changed: root.d.restore-panes != root.o.restore-panes;
+                                description: "開いていたフォルダーとペインの数を次回起動時に戻します";
+                                Switch { checked <=> SettingsApi.data.restore-panes; toggled => { SettingsApi.changed(); } }
+                            }
+                            SettingCard {
+                                title: "通知を出す";
+                                changed: root.d.notifications != root.o.notifications;
+                                description: "起動したとき、一時停止したとき、一時停止を解除したときに、Windows の通知を出します";
+                                Switch { checked <=> SettingsApi.data.notifications; toggled => { SettingsApi.changed(); } }
+                            }
+                            SettingCard {
+                                title: "起動時に更新を確認する";
+                                changed: root.d.check-updates != root.o.check-updates;
+                                description: "新しい版があれば通知で知らせます。更新は「バージョン情報」で行います";
+                                Switch { checked <=> SettingsApi.data.check-updates; toggled => { SettingsApi.changed(); } }
+                            }
+                        }
+                        if SettingsApi.page == 7: VerticalLayout {
+                            spacing: 6px;
+                            Heading { text: "テーマ"; }
+                            BlockCard {
+                                title: "テーマ";
+                                changed: root.d.theme != root.o.theme;
+                                description: "見本を押して選びます。「新規」で今のテーマを写したカスタムテーマを作り、色とフォントを変えられます";
+                                Button { text: "新規"; clicked => { SettingsApi.theme-new(); } }
+                                Button { text: "読み込み…"; clicked => { SettingsApi.theme-import(); } }
+                            }
+                            // テーマの見本（幅に合わせて折り返して並べる）。BlockCard の中に置くと高さが決まらないので、カードの下に続けて置く
+                            Rectangle {
+                                property <int> cols: max(1, Math.floor((self.width + root.card-gap) / (root.card-w + root.card-gap)));
+                                height: Math.ceil(SettingsApi.themes.length / self.cols) * (root.card-h + root.card-gap);
+                                for th[i] in SettingsApi.themes: ThemeCard {
+                                    x: Math.mod(i, parent.cols) * (root.card-w + root.card-gap);
+                                    y: Math.floor(i / parent.cols) * (root.card-h + root.card-gap);
+                                    width: root.card-w;
+                                    height: root.card-h;
+                                    item: th;
+                                    selected: SettingsApi.data.theme == i;
+                                    clicked => { SettingsApi.theme-select(i); }
+                                }
+                            }
+                            if SettingsApi.data.theme >= SettingsApi.preset-count: BlockCard {
+                                title: "カスタムテーマの編集";
+                                description: "下地で文字・ボタンの色が決まるので、背景は読みやすい明るさにしてください。アクセント色の明るさは下地に合わせて調整されます";
+                                Button { text: "書き出し…"; clicked => { SettingsApi.theme-export(); } }
+                                Button { text: "削除"; clicked => { SettingsApi.theme-delete(); } }
+                            }
+                            if SettingsApi.data.theme >= SettingsApi.preset-count: VerticalLayout {
+                                padding-left: 16px;
+                                padding-bottom: 8px;
+                                spacing: 6px;
+                                FieldRow {
+                                    label: "名前";
+                                    LineEdit { width: 240px; text <=> SettingsApi.data.t-name; edited => { SettingsApi.changed(); } }
+                                }
+                                FieldRow {
+                                    label: "下地";
+                                    ComboBox { width: 140px; model: ["ライト", "ダーク"]; current-index <=> SettingsApi.data.t-base; selected => { SettingsApi.changed(); } }
+                                }
+                                FieldRow { label: "パネル全体"; ColorField { value: SettingsApi.data.t-panel; which: 3; } }
+                                FieldRow { label: "ペイン"; ColorField { value: SettingsApi.data.t-pane; which: 4; } }
+                                FieldRow { label: "サイドバー"; ColorField { value: SettingsApi.data.t-side; which: 5; } }
+                                FieldRow { label: "コマンドバー"; ColorField { value: SettingsApi.data.t-bar; which: 6; } }
+                                FieldRow { label: "アクセント色"; ColorField { value: SettingsApi.data.t-accent; which: 2; } }
+                                FieldRow { label: "トリガー領域"; ColorField { value: SettingsApi.data.t-trigger; which: 7; } }
+                                FieldRow {
+                                    label: "光らせる";
+                                    Switch { checked <=> SettingsApi.data.t-highlight; toggled => { SettingsApi.changed(); } }
+                                    Text { text: "マウスが乗ったらトリガー領域を光らせます"; vertical-alignment: center; color: Palette.foreground; }
+                                }
+                                FieldRow {
+                                    label: "不透明度";
+                                    SpinBox { width: 100px; minimum: 1; maximum: 255; value <=> SettingsApi.data.t-idle-alpha; edited => { SettingsApi.changed(); } }
+                                    SpinBox { width: 100px; minimum: 1; maximum: 255; value <=> SettingsApi.data.t-hover-alpha; edited => { SettingsApi.changed(); } }
+                                    Text { text: "普段・乗ったとき（1〜255）"; vertical-alignment: center; color: Palette.foreground; }
+                                }
+                                FieldRow {
+                                    label: "フォント";
+                                    ComboBox { width: 240px; model: SettingsApi.fonts; current-index <=> SettingsApi.data.t-font; selected => { SettingsApi.changed(); } }
+                                }
+                            }
+                        }
+                        if SettingsApi.page == 8: VerticalLayout {
+                            spacing: 6px;
+                            Heading { text: "書き出し・読み込み"; }
+                            BlockCard {
+                                title: "設定ファイル";
+                                description: "設定画面の項目は、読み込むと画面に入り、OK で確定します。お気に入り・ペイン構成は、読み込むとすぐに置き換わります（キャンセルでは戻りません）";
+                            }
+                            VerticalLayout {
+                                padding-left: 16px;
+                                spacing: 6px;
+                                for f[k] in ["設定画面の項目", "お気に入り", "前回のペイン構成"]: FieldRow {
+                                    label: f;
+                                    Button { text: "書き出し…"; clicked => { SettingsApi.data-export(k); } }
+                                    Button { text: "読み込み…"; clicked => { SettingsApi.data-import(k); } }
+                                }
+                            }
+                        }
+                        if SettingsApi.page == 1: VerticalLayout {
+                            spacing: 6px;
+                            Heading { text: "パネル"; }
+                            SettingCard {
+                                title: "表示する位置";
+                                changed: root.d.edge != root.o.edge;
+                                ComboBox { width: 160px; model: ["右", "左", "上", "下"]; current-index <=> SettingsApi.data.edge; selected => { SettingsApi.changed(); } }
+                            }
+                            SettingCard {
+                                title: "パネルの幅";
+                                changed: root.ch-width;
+                                description: "作業領域に対する割合です（左右に表示するとき）";
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Slider { width: 160px; minimum: 15; maximum: 95; step: 1; value <=> SettingsApi.data.width-percent; released => { SettingsApi.changed(); } }
+                                    Pct { text: "\{round(SettingsApi.data.width-percent)} %"; }
+                                }
+                            }
+                            SettingCard {
+                                title: "パネルの高さ";
+                                changed: root.ch-height;
+                                description: "作業領域に対する割合です（上下に表示するとき）";
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Slider { width: 160px; minimum: 15; maximum: 95; step: 1; value <=> SettingsApi.data.height-percent; released => { SettingsApi.changed(); } }
+                                    Pct { text: "\{round(SettingsApi.data.height-percent)} %"; }
+                                }
+                            }
+                            SettingCard {
+                                title: "ペインの並べ方";
+                                changed: root.d.arrange != root.o.arrange;
+                                description: SettingsApi.data.arrange == 0 ? "見出しのボタンで左右／上下を切り替えます。左右でも 1 ペインあたり 420px 取れなければ上下に積みます"
+                                    : SettingsApi.data.arrange == 1 ? "1 ペインあたり 420px 取れれば左右、取れなければ上下に積みます（切り替えのボタンは出しません）"
+                                    : "見出しのボタンのとおりにします（幅が足りなくても左右に並べます）";
+                                ComboBox { width: 190px; model: ["切り替え＋幅で自動", "幅だけで自動", "切り替えだけ"]; current-index <=> SettingsApi.data.arrange; selected => { SettingsApi.changed(); } }
+                            }
+                            SettingCard {
+                                title: "「ペインを追加」で開くフォルダー";
+                                changed: root.ch-new-pane;
+                                description: SettingsApi.data.new-pane == 3 ? "開けないフォルダーのときは PC を開きます" : "";
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    if SettingsApi.data.new-pane == 3: LineEdit {
+                                        width: 320px;
+                                        placeholder-text: "フォルダーのパス（例: D:\\Work）";
+                                        text <=> SettingsApi.data.new-pane-path;
+                                        edited => { SettingsApi.changed(); }
+                                    }
+                                    ComboBox { width: 220px; model: ["選択中のペインと同じ", "PC", "ユーザーフォルダー", "カスタム"]; current-index <=> SettingsApi.data.new-pane; selected => { SettingsApi.changed(); } }
+                                }
+                            }
+                            SettingCard {
+                                title: "既定の表示";
+                                changed: root.d.view-mode != root.o.view-mode;
+                                description: "一覧の右下・キー操作・Ctrl+ホイールで切り替えた表示は、フォルダーごとに覚えます。覚えていないフォルダーはこの表示で開きます";
+                                ComboBox { width: 160px; model: ["詳細", "アイコン"]; current-index <=> SettingsApi.data.view-mode; selected => { SettingsApi.changed(); } }
+                            }
+                            SettingCard {
+                                title: "アイコンの大きさ";
+                                changed: root.d.icon-size != root.o.icon-size;
+                                description: "既定の表示や右下のボタンでアイコン表示にしたときの大きさ。Ctrl+Shift+1〜4（特大・大・中・小）、5（詳細）や Ctrl+ホイールでも変えられます";
+                                ComboBox { width: 160px; model: ["小（32px）", "中（48px）", "大（64px）", "特大（128px）"]; current-index <=> SettingsApi.data.icon-size; selected => { SettingsApi.changed(); } }
+                            }
+                            SettingCard {
+                                title: "一覧に出す列";
+                                changed: root.ch-cols;
+                                description: "名前は常に表示します。サイズは列に出さなくても、選択したときにステータス欄に出ます";
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    CheckBox { text: "更新日時"; checked <=> SettingsApi.data.col-date; toggled => { SettingsApi.changed(); } }
+                                    CheckBox { text: "種類"; checked <=> SettingsApi.data.col-kind; toggled => { SettingsApi.changed(); } }
+                                    CheckBox { text: "サイズ"; checked <=> SettingsApi.data.col-size; toggled => { SettingsApi.changed(); } }
+                                }
+                            }
+                            SettingCard {
+                                title: "開くときのアニメーション（ms）";
+                                changed: root.d.open-ms != root.o.open-ms;
+                                description: "0 でアニメーションなしになります";
+                                SpinBox { width: 130px; minimum: 0; maximum: 1000; step-size: 10; value <=> SettingsApi.data.open-ms; edited => { SettingsApi.changed(); } }
+                            }
+                            SettingCard {
+                                title: "閉じるときのアニメーション（ms）";
+                                changed: root.d.close-ms != root.o.close-ms;
+                                SpinBox { width: 130px; minimum: 0; maximum: 1000; step-size: 10; value <=> SettingsApi.data.close-ms; edited => { SettingsApi.changed(); } }
+                            }
+                            SettingCard {
+                                title: "「検索」ボタンを表示する";
+                                changed: root.d.show-search != root.o.show-search;
+                                description: "押すと、フォルダー内を名前で絞り込む欄が開きます";
+                                Switch { checked <=> SettingsApi.data.show-search; toggled => { SettingsApi.changed(); } }
+                            }
+                        }
+                        if SettingsApi.page == 2: VerticalLayout {
+                            spacing: 6px;
+                            // パネルを開く・閉じるすべての方法のまとめ（項目ごとの説明に散らさない）
+                            Rectangle {
+                                border-radius: 6px;
+                                background: Palette.alternate-background.with-alpha(0.25);
+                                border-width: 1px;
+                                border-color: Palette.border.with-alpha(0.6);
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 4px;
+                                    Text { text: "パネルを開くには"; font-weight: 600; color: Palette.foreground; }
+                                    Text { text: "・画面端のトリガー領域にマウスを乗せる（「開く操作」でクリックにもできます）。ファイルをドラッグしたまま画面端に留まっても開きます。一時停止中は画面端では開きません"; font-size: 12px; color: Palette.foreground; opacity: 0.8; wrap: word-wrap; }
+                                    Text { text: "・開閉のホットキーを押す、トレイアイコンをクリックする、トレイメニューの「開く」を選ぶ"; font-size: 12px; color: Palette.foreground; opacity: 0.8; wrap: word-wrap; }
+                                    Rectangle { height: 4px; }
+                                    Text { text: "パネルを閉じるには"; font-weight: 600; color: Palette.foreground; }
+                                    Text { text: "・パネル左上の「閉じる」を押す、開閉のホットキーを押す、トレイアイコンをクリックする"; font-size: 12px; color: Palette.foreground; opacity: 0.8; wrap: word-wrap; }
+                                    Text { text: "・自動で閉じる: 下の「閉じ方」でオンにした条件で閉じます。両方オンなら、パネルの外をクリックしても、マウスがパネルから出ても閉じます。どちらかがオンなら、ほかのアプリが手前に出たときも閉じます。両方オフなら自動では閉じません"; font-size: 12px; color: Palette.foreground; opacity: 0.8; wrap: word-wrap; }
+                                    Text { text: "・「固定」中と、ドラッグの最中は自動では閉じません"; font-size: 12px; color: Palette.foreground; opacity: 0.8; wrap: word-wrap; }
+                                }
+                            }
+                            Rectangle { height: 4px; }
+                            Heading { text: "開き方"; }
+                            SettingCard {
+                                title: "画面端に触れて開く";
+                                changed: root.d.trigger-enabled != root.o.trigger-enabled;
+                                Switch { checked <=> SettingsApi.data.trigger-enabled; toggled => { SettingsApi.changed(); } }
+                            }
+                            SettingCard {
+                                title: "開く操作";
+                                changed: root.d.trigger-mode != root.o.trigger-mode;
+                                ComboBox { width: 160px; model: ["マウスを乗せる", "クリック"]; current-index <=> SettingsApi.data.trigger-mode; selected => { SettingsApi.changed(); } }
+                            }
+                            SettingCard {
+                                title: "乗せてから開くまでの時間（ms）";
+                                changed: root.d.dwell-ms != root.o.dwell-ms;
+                                SpinBox { width: 130px; minimum: 0; maximum: 2000; step-size: 50; value <=> SettingsApi.data.dwell-ms; edited => { SettingsApi.changed(); } }
+                            }
+                            SettingCard {
+                                title: "トリガー領域の太さ（px）・長さ（%）";
+                                changed: root.ch-size;
+                                description: "長さは辺に対する割合です。端を空けて誤爆を減らします";
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    SpinBox { width: 100px; minimum: 1; maximum: 60; value <=> SettingsApi.data.thickness; edited => { SettingsApi.changed(); } }
+                                    SpinBox { width: 100px; minimum: 5; maximum: 100; value <=> SettingsApi.data.length-percent; edited => { SettingsApi.changed(); } }
+                                }
+                            }
+                            SettingCard {
+                                title: "すべてのモニターに置く";
+                                changed: root.d.all-monitors != root.o.all-monitors;
+                                description: "隣にモニターがある辺には置きません";
+                                Switch { checked <=> SettingsApi.data.all-monitors; toggled => { SettingsApi.changed(); } }
+                            }
+                            SettingCard {
+                                title: "全画面のアプリが手前にあるときは開かない";
+                                changed: root.d.suppress-full != root.o.suppress-full;
+                                Switch { checked <=> SettingsApi.data.suppress-full; toggled => { SettingsApi.changed(); } }
+                            }
+                            Rectangle { height: 10px; }
+                            Heading { text: "閉じ方"; }
+                            SettingCard {
+                                title: "パネルの外をクリックしたら閉じる";
+                                changed: root.d.hide-click != root.o.hide-click;
+                                Switch { checked <=> SettingsApi.data.hide-click; toggled => { SettingsApi.changed(); } }
+                            }
+                            SettingCard {
+                                title: "マウスがパネルから出たら閉じる";
+                                changed: root.d.hide-leave != root.o.hide-leave;
+                                Switch { checked <=> SettingsApi.data.hide-leave; toggled => { SettingsApi.changed(); } }
+                            }
+                            SettingCard {
+                                title: "マウスが出てから閉じるまで（ms）";
+                                changed: root.d.hide-delay != root.o.hide-delay;
+                                SpinBox { width: 130px; minimum: 0; maximum: 3000; step-size: 50; enabled: SettingsApi.data.hide-leave; value <=> SettingsApi.data.hide-delay; edited => { SettingsApi.changed(); } }
+                            }
+                        }
+                        // ホットキー（2026-12-06 ユーザー要望で「開き方・閉じ方」から分けた）
+                        if SettingsApi.page == 9: VerticalLayout {
+                            spacing: 6px;
+                            SettingCard {
+                                title: "開閉のホットキー";
+                                changed: root.d.hotkey != root.o.hotkey;
+                                description: "欄を押してから、割り当てたいキーの組み合わせを押してください（Ctrl・Alt・Shift・Win のどれかと一緒に）";
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    HotkeyBox { which: 0; text: SettingsApi.data.hotkey; }
+                                    Button { text: "解除"; enabled: SettingsApi.data.hotkey != ""; clicked => { SettingsApi.hotkey-clear(0); } }
+                                }
+                            }
+                            SettingCard {
+                                title: "一時停止のホットキー";
+                                changed: root.d.pause-hotkey != root.o.pause-hotkey;
+                                description: "一時停止中は、画面端に触れてもパネルが出ません（トレイメニューからも切り替えられます）";
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    HotkeyBox { which: 1; text: SettingsApi.data.pause-hotkey; }
+                                    Button { text: "解除"; enabled: SettingsApi.data.pause-hotkey != ""; clicked => { SettingsApi.hotkey-clear(1); } }
+                                }
+                            }
+                            SettingCard {
+                                title: "固定のホットキー";
+                                changed: root.d.pin-hotkey != root.o.pin-hotkey;
+                                description: "パネルを開いているときだけ効きます（パネル見出しの「固定」と同じ。タイトルの部分のダブルクリックでも切り替えられます）";
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    HotkeyBox { which: 2; text: SettingsApi.data.pin-hotkey; }
+                                    Button { text: "解除"; enabled: SettingsApi.data.pin-hotkey != ""; clicked => { SettingsApi.hotkey-clear(2); } }
+                                }
+                            }
+                            SettingCard {
+                                title: "新しいペインを開くホットキー";
+                                changed: root.d.new-pane-hotkey != root.o.new-pane-hotkey;
+                                description: "パネルを閉じているときは、開いてからペインを足します（フォルダーは「ペインを追加」と同じ）";
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    HotkeyBox { which: 3; text: SettingsApi.data.new-pane-hotkey; }
+                                    Button { text: "解除"; enabled: SettingsApi.data.new-pane-hotkey != ""; clicked => { SettingsApi.hotkey-clear(3); } }
+                                }
+                            }
+                            SettingCard {
+                                title: "新しいウィンドウを開くホットキー";
+                                changed: root.d.new-window-hotkey != root.o.new-window-hotkey;
+                                description: "単独のウィンドウを開きます（フォルダーは「ペインを追加」と同じ。トレイメニューと、アプリをもう一度起動したときも同じ）";
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    HotkeyBox { which: 4; text: SettingsApi.data.new-window-hotkey; }
+                                    Button { text: "解除"; enabled: SettingsApi.data.new-window-hotkey != ""; clicked => { SettingsApi.hotkey-clear(4); } }
+                                }
+                            }
+                        }
+                        if SettingsApi.page == 3: VerticalLayout {
+                            spacing: 6px;
+                            Heading { text: "サイドバー"; }
+                            SettingCard {
+                                title: "お気に入りを表示する";
+                                changed: root.d.show-favs != root.o.show-favs;
+                                Switch { checked <=> SettingsApi.data.show-favs; toggled => { SettingsApi.changed(); } }
+                            }
+                            SettingCard {
+                                title: "幅（px）";
+                                changed: root.d.favs-width != root.o.favs-width;
+                                description: "サイドバーとペインの境目のドラッグでも変えられます";
+                                SpinBox { width: 130px; minimum: 140; maximum: 600; step-size: 10; value <=> SettingsApi.data.favs-width; edited => { SettingsApi.changed(); } }
+                            }
+                            SettingCard {
+                                title: "フォルダーツリーを最初から開いておく";
+                                changed: root.d.tree-open != root.o.tree-open;
+                                description: "オフのときは、見出しを押すと開きます";
+                                Switch { checked <=> SettingsApi.data.tree-open; toggled => { SettingsApi.changed(); } }
+                            }
+                            SettingCard {
+                                title: "グループの既定の色";
+                                changed: root.d.group-color != root.o.group-color;
+                                description: "色を付けていないグループの丸の色です";
+                                ColorField { value: SettingsApi.data.group-color; which: 1; }
+                            }
+                            SettingCard {
+                                title: "色の印とラベル";
+                                changed: SettingsApi.tags-changed;
+                                description: "お気に入りに付ける印です。色だけで区別しなくて済むよう、短いラベルを添えます（空にすると既定のラベルになります）";
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    for t[i] in SettingsApi.tags: HorizontalLayout {
+                                        spacing: 8px;
+                                        Rectangle { width: 22px; height: 22px; y: 5px; border-radius: 11px; background: t.color; }
+                                        Text { text: t.name; width: 20px; vertical-alignment: center; color: Palette.foreground; }
+                                        LineEdit { width: 130px; text: t.label; edited(v) => { SettingsApi.tag-edited(i, v); } }
+                                    }
+                                }
+                            }
+                            SettingCard {
+                                title: "長い名前を折り返して表示する";
+                                changed: root.d.wrap-names != root.o.wrap-names;
+                                description: "お気に入りの名前を 2 行まで出します。オフのときは省略記号で 1 行に収めます";
+                                Switch { checked <=> SettingsApi.data.wrap-names; toggled => { SettingsApi.changed(); } }
+                            }
+                        }
+                        if SettingsApi.page == 4: VerticalLayout {
+                            spacing: 6px;
+                            Heading { text: "コマンドバー"; }
+                            Text {
+                                text: "左のつまみをドラッグして、ボタンを「バーに表示」「「…」の中」「表示しない」の枠の間で移したり、順番を変えたりできます。区切り線はバーと「…」の中の枠で使えます（ボタンはアクティブなペインに対して働きます）";
+                                color: Palette.foreground;
+                                opacity: 0.8;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                Button { text: "区切り線を追加"; clicked => { SettingsApi.cmd-add-sep(); } }
+                                Button { text: "既定に戻す"; clicked => { SettingsApi.cmd-reset(); } }
+                            }
+                            cmd-list := VerticalLayout {
+                                spacing: 0px;
+                                for b[i] in SettingsApi.cmds: Rectangle {
+                                    height: CmdLook.row;
+                                    // 枠の地（見出しの行から枠の最後の行まで続けて塗り、角を丸める）。見出しの上は枠の間の隙間
+                                    Rectangle {
+                                        y: b.header ? 10px : 0px;
+                                        height: parent.height - self.y - (b.last ? 4px : 0px);
+                                        border-top-left-radius: b.header ? 8px : 0px;
+                                        border-top-right-radius: b.header ? 8px : 0px;
+                                        border-bottom-left-radius: b.last ? 8px : 0px;
+                                        border-bottom-right-radius: b.last ? 8px : 0px;
+                                        background: Palette.alternate-background.with-alpha(0.5);
+                                    }
+                                    if b.header: HorizontalLayout {
+                                        y: 10px;
+                                        height: parent.height - 10px - (b.last ? 4px : 0px);
+                                        padding-left: 12px;
+                                        padding-right: 12px;
+                                        spacing: 10px;
+                                        Text { text: b.label; font-weight: 600; vertical-alignment: center; color: Palette.foreground; }
+                                        Text {
+                                            text: b.empty ? "（ここへドラッグして移す）" : "";
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            color: Palette.foreground;
+                                            opacity: 0.6;
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                    // ドラッグ中に離すと入る位置の印（この行の上）
+                                    if root.cmd-from >= 0 && root.cmd-to == i && root.cmd-to != root.cmd-from && root.cmd-to != root.cmd-from + 1: Rectangle {
+                                        x: 8px;
+                                        width: parent.width - 16px;
+                                        y: 0px;
+                                        height: 2px;
+                                        background: Look.drop;
+                                    }
+                                    if root.cmd-from >= 0 && i == SettingsApi.cmds.length - 1 && root.cmd-to == SettingsApi.cmds.length && root.cmd-from != i: Rectangle {
+                                        x: 8px;
+                                        width: parent.width - 16px;
+                                        y: parent.height - 2px;
+                                        height: 2px;
+                                        background: Look.drop;
+                                    }
+                                    if !b.header: Rectangle {
+                                        x: 6px;
+                                        width: parent.width - 12px;
+                                        y: 2px;
+                                        height: parent.height - 4px - (b.last ? 4px : 0px);
+                                        border-radius: 6px;
+                                        background: b.sep ? transparent : root.cmd-from == i ? Look.selected-fill : Palette.background.with-alpha(0.6);
+                                        opacity: !b.sep && b.place == 2 ? 0.6 : 1;
+                                        HorizontalLayout {
+                                            padding-left: 4px;
+                                            padding-right: 8px;
+                                            spacing: 10px;
+                                            // 並べ替えのつまみ
+                                            Rectangle {
+                                                width: 24px;
+                                                Glyph { text: "\u{E76F}"; opacity: hta.has-hover || hta.pressed ? 0.9 : 0.4; font-size: 12px; }
+                                                hta := TouchArea {
+                                                    mouse-cursor: MouseCursor.grab;
+                                                    pointer-event(ev) => {
+                                                        if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                                                            root.cmd-from = i;
+                                                            root.cmd-to = i;
+                                                            root.cmd-sy = self.absolute-position.y + self.mouse-y;
+                                                        } else if ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left {
+                                                            if root.cmd-from >= 0 && root.cmd-to != root.cmd-from && root.cmd-to != root.cmd-from + 1 {
+                                                                SettingsApi.cmd-move(root.cmd-from, root.cmd-to);
+                                                            }
+                                                            root.cmd-from = -1;
+                                                            root.cmd-to = -1;
+                                                        }
+                                                    }
+                                                    moved => {
+                                                        if root.cmd-from >= 0 {
+                                                            // 行の真ん中より上ならその前、下なら次の行の前に入れる
+                                                            let rel = (self.absolute-position.y + self.mouse-y - cmd-list.absolute-position.y) / CmdLook.row;
+                                                            // 先頭の枠の見出しより前には入れない
+                                                            root.cmd-to = max(1, min(SettingsApi.cmds.length, round(rel)));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if b.sep: Rectangle { horizontal-stretch: 1; Rectangle { y: (parent.height - 1px) / 2; height: 1px; background: Palette.border; } }
+                                            if b.sep: Text { text: "区切り線"; font-size: 12px; vertical-alignment: center; color: Palette.foreground; opacity: 0.6; }
+                                            if b.sep: Rectangle { horizontal-stretch: 1; Rectangle { y: (parent.height - 1px) / 2; height: 1px; background: Palette.border; } }
+                                            if b.sep: ToolButton { glyph: "\u{E711}"; glyph-size: 10px; height: 28px; y: (parent.height - self.height) / 2; tip: "区切り線を消す"; clicked => { SettingsApi.cmd-remove(i); } }
+                                            if !b.sep: Glyph { width: 20px; text: b.glyph; }
+                                            if !b.sep: Text { text: b.label; vertical-alignment: center; color: Palette.foreground; horizontal-stretch: 1; overflow: elide; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if SettingsApi.page == 5: VerticalLayout {
+                            spacing: 6px;
+                            Heading { text: "ファイルピッカー／セーバー拡張"; }
+                            SettingCard {
+                                title: "開く／保存ダイアログの横にフォルダー一覧を出す";
+                                description: "ダイアログが手前にある間、横にお気に入り・ペインで開いているフォルダー・開いているエクスプローラーを並べます。押すと、ダイアログの参照先がそのフォルダーへ移動します。管理者権限のアプリ、UWP、Qt/GTK の独自ダイアログは対象外です";
+                                Switch { checked <=> SettingsApi.data.file-picker; toggled => { SettingsApi.changed(); } }
+                            }
+                        }
+                        if SettingsApi.page == 6: VerticalLayout {
+                            spacing: 10px;
+                            Heading { text: "バージョン情報"; }
+                            Text { text: "ExploLauncher（Rust + Slint 版）  \{SettingsApi.version}"; color: Palette.foreground; }
+                            Text { text: "設定フォルダー: \{SettingsApi.settings-path}"; color: Palette.foreground; opacity: 0.7; wrap: word-wrap; }
+                            HorizontalLayout {
+                                alignment: start;
+                                Button { text: "設定フォルダーを開く"; clicked => { SettingsApi.open-settings-folder(); } }
+                            }
+                            HorizontalLayout {
+                                alignment: start;
+                                spacing: 8px;
+                                Button { text: "更新を確認"; enabled: !SettingsApi.update-busy; clicked => { SettingsApi.check-update(); } }
+                                if SettingsApi.update-version != "": Button {
+                                    text: "\{SettingsApi.update-version} に更新";
+                                    primary: true;
+                                    enabled: !SettingsApi.update-busy;
+                                    clicked => { SettingsApi.apply-update(); }
+                                }
+                            }
+                            if SettingsApi.update-status != "": Text { text: SettingsApi.update-status; color: Palette.foreground; wrap: word-wrap; }
+                            HorizontalLayout {
+                                alignment: start;
+                                AboutSlint { width: 300px; }
+                            }
+                        }
+                    }
+                }
+            }
+            // OK / キャンセル
+            Rectangle {
+                height: 56px;
+                background: Palette.alternate-background.with-alpha(0.4);
+                HorizontalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    Button { text: "既定に戻す"; clicked => { SettingsApi.reset(); } }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: SettingsApi.message != "" ? SettingsApi.message : "変更はすぐに画面へ反映されます。キャンセルで元に戻ります。";
+                        font-size: 12px;
+                        color: SettingsApi.message != "" && !SettingsApi.message-ok ? #c42b1c : Palette.foreground;
+                        opacity: SettingsApi.message != "" ? 1 : 0.6;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                        overflow: elide;
+                    }
+                    Button { text: "OK"; primary: true; width: 100px; clicked => { SettingsApi.ok(); } }
+                    Button { text: "キャンセル"; width: 100px; clicked => { SettingsApi.cancel(); } }
+                }
+            }
+        }
+    }
+}

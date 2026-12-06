@@ -1,0 +1,885 @@
+// ExploLauncher の画面。配置と見た目はモック（mock/）で確定したデザインに合わせる。
+// 見た目は Fluent スタイル（Slint 1.16 以降の既定）。まだ機能が無いボタンは、そのフェーズまで押せない状態で置く
+import { LineEdit, ScrollView, Palette } from "std-widgets.slint";
+import { Look, ToolButton, VSep, Glyph, RowBackground } from "common.slint";
+import { Breadcrumb } from "breadcrumb.slint";
+import { PaneView, PaneInfo, FileRow, ListGeom, PaneApi } from "pane.slint";
+import { Sidebar, FavRow, TreeRow, SideApi } from "sidebar.slint";
+import { SettingsView, SettingsApi, SettingsData, TagItem, CmdItem, ThemeItem } from "settings.slint";
+import { MenuLayer, MenuApi, MenuRow } from "menu.slint";
+
+export { FileRow, PaneInfo, ListGeom, PaneApi, FavRow, TreeRow, SideApi, SettingsApi, SettingsData, TagItem, CmdItem, ThemeItem, Look, MenuApi, MenuRow }
+export { PickerWindow, PickerRow } from "picker.slint";
+
+/// コマンドバーの 1 つ（区切り線か、ボタン）。ボタンの絵と説明は Rust 側の表から入れる
+export struct BarItem {
+    id: string,
+    sep: bool,
+    glyph: string,
+    tip: string,
+}
+
+// コマンドバーのボタン 1 つ（新規作成と開くは ▾ 付き）。押せるかどうかはボタンの種類と選択の状態で決まる
+component BarButton inherits HorizontalLayout {
+    in property <BarItem> item;
+    in property <bool> in-folder;
+    in property <bool> has-selection;
+    in property <bool> single-selection;
+    /// フォルダーだけを選んでいるか（「開く」の ▾ を押せなくする）
+    in property <bool> folders-only;
+    in property <bool> can-paste;
+    in property <bool> can-undo;
+    in property <bool> can-redo;
+    in property <image> open-icon;
+    /// ボタンが押された（ID、メニューを出す位置）
+    callback run(string, length, length);
+    spacing: 2px;
+    property <string> id: root.item.id;
+    property <image> no-icon;
+    property <bool> enabled: root.id == "new" ? root.in-folder
+        : root.id == "open" ? root.has-selection
+        : root.id == "cut" || root.id == "copy" || root.id == "delete" ? root.in-folder && root.has-selection
+        : root.id == "paste" ? root.in-folder && root.can-paste
+        : root.id == "rename" ? root.in-folder && root.single-selection
+        : root.id == "undo" ? root.can-undo
+        : root.id == "redo" ? root.can-redo
+        : root.id == "select-none" ? root.has-selection
+        // PC（パスの無い場所）で何も選んでいなければ押せない（PC 自体のプロパティは開けない）
+        : root.id == "properties" ? root.in-folder || root.has-selection
+        : true;
+    if root.item.sep: VSep { y: 8px; }
+    if !root.item.sep: ToolButton {
+        glyph: root.item.glyph;
+        icon: root.id == "open" ? root.open-icon : root.no-icon;
+        label: root.id == "open" ? "開く" : "";
+        tip: root.item.tip;
+        enabled: root.enabled;
+        clicked => { root.run(root.id, self.absolute-position.x, self.absolute-position.y + self.height); }
+    }
+    if root.id == "new": ToolButton { glyph: "\u{E70D}"; tip: "新規作成（ショートカット・テキスト等）"; glyph-size: 9px; min-width: 18px; enabled: root.in-folder; clicked => { root.run("new-menu", self.absolute-position.x, self.absolute-position.y + self.height); } }
+    if root.id == "open": ToolButton { glyph: "\u{E70D}"; tip: "プログラムから開く"; glyph-size: 9px; min-width: 18px; enabled: root.in-folder && root.has-selection && !root.folders-only; clicked => { root.run("open-with", self.absolute-position.x, self.absolute-position.y + self.height); } }
+}
+
+/// 開いているエクスプローラー（取り込みの一覧）
+export struct ExplorerItem {
+    label: string,
+    path: string,
+    icon: image,
+    /// 取り込めるか（実在のフォルダーか PC。ホーム・ギャラリー等は開けない）
+    enabled: bool,
+}
+
+// トレイアイコン。一時停止はチェック付きの項目で、状態は Rust 側と双方向に持つ
+// （自動起動は設定画面にあるので、2026-12-06 ユーザー要望でメニューから外した）
+export component Tray inherits SystemTrayIcon {
+    icon: @image-url("../assets/icon.png");
+    tooltip: root.paused ? "ExploLauncher（一時停止中）" : "ExploLauncher";
+    in-out property <bool> paused;
+    callback toggle();
+    callback open-panel();
+    callback new-window();
+    callback pause-changed(bool);
+    callback open-settings();
+    callback quit();
+    clicked => { root.toggle(); }
+    Menu {
+        // メニューを出す右クリックの時点でパネルは外側クリックで閉じるので、「開く」だけにする（C# 版と同じ）
+        MenuItem {
+            title: "パネルを開く";
+            activated => { root.open-panel(); }
+        }
+        MenuItem {
+            title: "新しいウィンドウを開く";
+            activated => { root.new-window(); }
+        }
+        MenuItem {
+            title: "ランチャーを一時停止";
+            checkable: true;
+            checked <=> root.paused;
+            activated => { root.pause-changed(root.paused); }
+        }
+        // パネルを開いて設定画面を出す
+        MenuItem {
+            title: "設定";
+            activated => { root.open-settings(); }
+        }
+        MenuItem {
+            title: "終了";
+            activated => { root.quit(); }
+        }
+    }
+}
+
+// ------------------------------------------------------------ パネル全体
+
+export component Panel inherits Window {
+    title: root.detached ? root.window-title : "ExploLauncher";
+    // 切り離したウィンドウ（ペイン 1 つの単独のウィンドウ）は、普通の枠付きのウィンドウにする
+    no-frame: !root.detached;
+    always-on-top: !root.detached;
+    preferred-width: 760px;
+    preferred-height: 800px;
+    background: Look.panel-bg;
+    default-font-family: Look.font-family != "" ? Look.font-family : "Segoe UI Variable Text";
+    default-font-size: 13px;
+
+    // テーマ: 0=OS に合わせる、1=ライト、2=ダーク（設定の Theme）
+    in property <int> theme-mode;
+    /// 切り離したウィンドウとして動いているか（パネルの見出し・サイドバー・ペインの追加を出さない）と、そのタイトル
+    in property <bool> detached;
+    in property <string> window-title;
+    changed theme-mode => { root.apply-theme(); }
+    init => { root.apply-theme(); }
+    function apply-theme() {
+        Palette.color-scheme = root.theme-mode == 1 ? ColorScheme.light : root.theme-mode == 2 ? ColorScheme.dark : ColorScheme.unknown;
+    }
+
+    /// 閉じる・固定を左に置くか（画面の右端・上下に出すとき）。左端に出すときは右に置く（画面の内側に寄せる）
+    in property <bool> inner-left: true;
+    /// パネルを貼り付けている辺（0=右、1=左、2=上、3=下）。内側の境目のドラッグで大きさを変えるつまみの位置に使う
+    in property <int> panel-edge;
+    /// サイドバー（お気に入り）を出すか（設定の ShowFavorites）
+    in property <bool> show-sidebar: true;
+    /// 設定画面を出しているか（パネルの上に重ねる）
+    in property <bool> settings-open;
+    /// コマンドバーの並び（バーに出すものだけ）と、「…」の中に何かあるか
+    in property <[BarItem]> bar-items;
+    in property <bool> has-more: true;
+    /// 一覧に出す列（名前のほか）
+    in property <bool> col-date: true;
+    in property <bool> col-kind;
+    in property <bool> col-size: true;
+    /// 「検索」ボタンを出すか
+    in property <bool> show-search: true;
+    /// ペインの並べ方の決め方: 0=切り替え＋幅で自動、1=幅だけで自動、2=切り替えだけ
+    in property <int> arrange;
+    /// お気に入りの長い名前を折り返すか
+    in property <bool> wrap-favs;
+
+    in property <string> path;
+    in property <[string]> crumbs;
+    in property <image> root-icon;
+    /// サイドバー: お気に入りとフォルダーツリーの行（開いているものだけ）
+    in property <[FavRow]> favs;
+    in property <[TreeRow]> tree;
+    in-out property <bool> tree-open;
+    in property <int> fav-rename-index: -1;
+    in property <string> fav-rename-text;
+    in property <int> fav-rename-sel-end;
+    in property <int> drop-fav-row: -1;
+    /// サイドバーの幅（設定の FavoritesWidth）。境目のドラッグで変え、離したら sidebar-resized で保存する
+    in-out property <length> sidebar-width: 220px;
+    /// 開いているエクスプローラー（取り込みの一覧。出す直前に explorers-requested で入れる）
+    in property <[ExplorerItem]> explorers;
+    /// 取り込めるエクスプローラーがあるか（パネルを開いたときに調べる）
+    in property <bool> can-import;
+    /// ペイン。枠は 4 つ固定で、panes は枠ごとの表示内容（4 件）、rowsN は枠 N の一覧
+    in property <[PaneInfo]> panes;
+    in property <[FileRow]> rows0;
+    in property <[FileRow]> rows1;
+    in property <[FileRow]> rows2;
+    in property <[FileRow]> rows3;
+    in property <int> pane-count: 1;
+    /// アクティブなペインの枠（操作系・コマンドバーはこのペインに対して働く）
+    in property <int> active-slot;
+    /// 左右に並べるか（設定の SideBySidePanes）。左右にしていても 1 ペインあたり 420px 取れなければ上下に積む
+    in property <bool> side-by-side;
+    out property <bool> side: root.arrange == 1 ? root.width-fits : root.arrange == 2 ? root.side-by-side : root.side-by-side && root.width-fits;
+    /// 1 ペインあたり 420px 取れるか
+    property <bool> width-fits: (area.width - root.gap * (root.pane-count - 1)) / max(1, root.pane-count) >= 420px;
+    in property <bool> can-back;
+    in property <bool> can-fwd;
+    in property <bool> can-up;
+    in property <bool> has-selection;
+    in property <bool> single-selection;
+    in property <bool> folders-only;
+    /// 表示中がフォルダー（PC のドライブ一覧ではない）か
+    in property <bool> in-folder;
+    in property <bool> can-paste;
+    in property <bool> can-undo;
+    in property <bool> can-redo;
+    out property <length> row-h: Look.row-height;
+    // アイコン表示の左の余白（ドロップ先の計算に使う）
+    out property <length> tile-margin: Look.tile-margin;
+    out property <length> side-row-h: Look.tree-row-height;
+    out property <length> fav-row-h: side.fav-row-h;
+    in property <bool> pinned;
+    /// 「開く」ボタンに出すアイコン（選んだファイルの既定のアプリ。無ければ元のアイコン）
+    in property <image> open-icon;
+    /// 並べ方を切り替えられるか（ペインが 2 つ以上で、幅で自動にするときは左右に並べるだけの幅がある）
+    out property <bool> side-fits: root.pane-count > 1 && (root.arrange == 2 || root.width-fits);
+    in property <bool> drop-favs;
+    /// 検索欄を出しているか（別のフォルダーへ移ると閉じる）と、検索の文字
+    in-out property <bool> searching;
+    in-out property <string> search-text;
+    property <bool> search-focus;
+    // ドロップ先の判定に使う（ウィンドウ内の論理座標）
+    out property <length> favs-x: favs-area.absolute-position.x;
+    out property <length> favs-y: favs-area.absolute-position.y;
+    out property <length> favs-width: favs-area.width;
+    out property <length> favs-height: favs-area.height;
+    out property <length> fav-list-y: side.fav-list-y;
+    out property <length> tree-list-y: side.tree-list-y;
+    out property <length> tree-head-y: side.tree-head-y;
+    out property <bool> favs-open: side.favs-open;
+
+
+    callback close-panel();
+    /// パネルの内側の境目のドラッグ（0=押した、1=動かした、2=離した）
+    callback panel-resize(int);
+    callback toggle-pin();
+    callback toggle-sidebar();
+    callback back();
+    callback forward();
+    callback up();
+    callback refresh();
+    callback sort-by(int);
+    callback navigate(string);
+    callback crumb-clicked(int);
+    callback crumb-menu(int, length, length);
+    /// 新規作成 ▾、プログラムから開く ▾、その他の操作 … （メニューを出す位置）
+    callback new-menu(length, length);
+    callback open-with-menu(length, length);
+    callback more-menu(length, length);
+    callback overflow-menu(length, length);
+    /// フォルダー内検索（表示中のフォルダーを名前で絞り込む）の文字が変わった
+    callback search-changed(string);
+    callback open-selected();
+    callback select-all();
+    callback clear-selection();
+    callback invert-selection();
+    callback sidebar-resized(length);
+    /// ペインの並べ方（左右／上下）を切り替える
+    callback toggle-side-by-side();
+    callback explorers-requested();
+    /// 取り込む: 一覧の番号と、新しいペインに分割して開くか
+    callback import-explorer(int, bool);
+    callback new-folder();
+    callback cut();
+    callback copy();
+    callback paste();
+    callback delete(bool);
+    callback rename();
+    callback add-pane();
+    callback undo();
+    callback redo();
+    callback properties();
+    /// コマンドバーのボタン（ID、メニューを出す位置）
+    callback command(string, length, length);
+    callback open-settings();
+
+    /// アクティブなペインの一覧にフォーカスを移す
+    public function focus-list() {
+        if root.active-slot == 0 { p0.focus-list(); }
+        else if root.active-slot == 1 { p1.focus-list(); }
+        else if root.active-slot == 2 { p2.focus-list(); }
+        else { p3.focus-list(); }
+    }
+    function close-search() {
+        root.searching = false;
+        root.search-text = "";
+        root.search-changed("");
+        root.focus-list();
+    }
+
+    // ---- ペインの並べ方（大きさは並び順の位置ごとの割合。境目のドラッグで変える。保存しない）
+    property <length> gap: 6px;
+    // 並び順を変えたときは、ペインと一緒に大きさも移す（Rust 側で入れ替える）
+    in-out property <float> f0: 1;
+    in-out property <float> f1;
+    in-out property <float> f2;
+    in-out property <float> f3;
+    /// 並べる向きの、ペインに使える長さ（間を除く）
+    property <length> avail: (root.side ? area.width : area.height) - root.gap * (root.pane-count - 1);
+    pure function frac(p: int) -> float {
+        p == 0 ? root.f0 : p == 1 ? root.f1 : p == 2 ? root.f2 : root.f3
+    }
+    /// 位置 p のペインの始まり（並べる向き）
+    pure function off(p: int) -> length {
+        root.avail * ((p >= 1 ? root.f0 : 0) + (p >= 2 ? root.f1 : 0) + (p >= 3 ? root.f2 : 0)) + root.gap * p
+    }
+    pure function len(p: int) -> length {
+        root.avail * root.frac(p)
+    }
+    // 枠の位置と大きさ。使っていない枠（pos = -1）は並びの終わりの外に大きさ 0 で置く
+    // （追加したペインは終わりから広がって出てくる）
+    pure function gx(pos: int) -> length {
+        root.side ? (pos < 0 ? area.width : root.off(pos)) : 0
+    }
+    pure function gy(pos: int) -> length {
+        root.side ? 0 : (pos < 0 ? area.height : root.off(pos))
+    }
+    pure function gw(pos: int) -> length {
+        root.side ? (pos < 0 ? 0 : root.len(pos)) : area.width
+    }
+    pure function gh(pos: int) -> length {
+        root.side ? area.height : (pos < 0 ? 0 : root.len(pos))
+    }
+    /// 追加・閉じる・並べ替え・均等化のアニメーションの長さ。境目のドラッグ中は付けない（遅れて付いてくるため）
+    property <bool> resizing;
+    property <duration> anim: root.resizing ? 0ms : 180ms;
+    function set-frac(p: int, v: float) {
+        if p == 0 { root.f0 = v; }
+        else if p == 1 { root.f1 = v; }
+        else if p == 2 { root.f2 = v; }
+        else { root.f3 = v; }
+    }
+    /// 大きさを均等にする（ペインの数を変えたときにも呼ぶ）
+    public function equalize() {
+        let v = 1 / max(1, root.pane-count);
+        root.f0 = v;
+        root.f1 = v;
+        root.f2 = v;
+        root.f3 = v;
+    }
+    /// 位置 k と k+1 の境目を d（avail に対する割合）だけ動かす。どちらも最小の大きさは残す
+    function resize(k: int, d: float) {
+        let a = root.frac(k);
+        let b = root.frac(k + 1);
+        let m = (root.side ? 240px : 120px) / root.avail;
+        if a + b < 2 * m { return; }
+        let nd = min(max(d, m - a), b - m);
+        root.set-frac(k, a + nd);
+        root.set-frac(k + 1, b - nd);
+    }
+
+    // ---- 見出しのドラッグで並び順を変える
+    property <int> drag-slot: -1;
+    property <int> drag-to: -1;
+    /// ウィンドウ内の座標にあるペインの位置
+    public function pos-at(ax: length, ay: length) -> int {
+        let v = root.side ? ax - area.absolute-position.x : ay - area.absolute-position.y;
+        root.pane-count <= 1 || v < root.off(1) ? 0 : root.pane-count <= 2 || v < root.off(2) ? 1 : root.pane-count <= 3 || v < root.off(3) ? 2 : 3
+    }
+    pure function outside(ax: length, ay: length) -> bool {
+        ax < 0 || ay < 0 || ax >= root.width || ay >= root.height
+    }
+    function drag-over(slot: int, ax: length, ay: length) {
+        root.drag-slot = slot;
+        // ウィンドウの外では並べ替えない（パネルでは離すと切り離し、切り離したウィンドウではパネルへ戻す）。
+        // カーソルの横に、離すと何が起きるかを出す
+        if root.outside(ax, ay) {
+            root.drag-to = -1;
+            PaneApi.drag-label(root.detached ? 0 : 1);
+            PaneApi.drag-outside(slot);
+        } else {
+            root.drag-to = root.pos-at(ax, ay);
+            PaneApi.drag-label(root.drag-to != root.panes[slot].pos ? 2 : 0);
+        }
+    }
+    /// 位置 q にあるペインのフォルダー名
+    pure function title-at(q: int) -> string {
+        root.panes[0].pos == q ? root.panes[0].title : root.panes[1].pos == q ? root.panes[1].title
+            : root.panes[2].pos == q ? root.panes[2].title : root.panes[3].pos == q ? root.panes[3].title : ""
+    }
+    /// 見出しのドラッグ中、位置 p に来るペインのフォルダー名（ドラッグしていなければ空）
+    pure function preview-at(p: int) -> string {
+        if root.drag-slot < 0 || root.drag-to < 0 || p < 0 { return ""; }
+        let f = root.panes[root.drag-slot].pos;
+        let t = root.drag-to;
+        if p == t { return root.title-at(f); }
+        if f < t && p >= f && p < t { return root.title-at(p + 1); }
+        if t < f && p > t && p <= f { return root.title-at(p - 1); }
+        root.title-at(p)
+    }
+    function drag-end(slot: int, pos: int, ax: length, ay: length) {
+        let to = root.pos-at(ax, ay);
+        root.drag-slot = -1;
+        root.drag-to = -1;
+        PaneApi.drag-label(0);
+        if root.outside(ax, ay) {
+            PaneApi.drop-outside(slot);
+        } else if to != pos {
+            PaneApi.move-pane(slot, to);
+        }
+    }
+
+    // ---- Rust 側から枠ごとの一覧の状態を読み書きする
+    public function scroll-of(slot: int) -> length {
+        slot == 0 ? p0.scroll-y : slot == 1 ? p1.scroll-y : slot == 2 ? p2.scroll-y : p3.scroll-y
+    }
+    public function set-scroll(slot: int, v: length) {
+        if slot == 0 { p0.scroll-y = v; }
+        else if slot == 1 { p1.scroll-y = v; }
+        else if slot == 2 { p2.scroll-y = v; }
+        else { p3.scroll-y = v; }
+    }
+    public function list-geom(slot: int) -> ListGeom {
+        if slot == 0 { return { x: p0.list-x, y: p0.list-y, width: p0.list-width, height: p0.list-height, cols: p0.grid-cols, tile-w: p0.tile-w, tile-h: p0.tile-h }; }
+        if slot == 1 { return { x: p1.list-x, y: p1.list-y, width: p1.list-width, height: p1.list-height, cols: p1.grid-cols, tile-w: p1.tile-w, tile-h: p1.tile-h }; }
+        if slot == 2 { return { x: p2.list-x, y: p2.list-y, width: p2.list-width, height: p2.list-height, cols: p2.grid-cols, tile-w: p2.tile-w, tile-h: p2.tile-h }; }
+        { x: p3.list-x, y: p3.list-y, width: p3.list-width, height: p3.list-height, cols: p3.grid-cols, tile-w: p3.tile-w, tile-h: p3.tile-h }
+    }
+
+    VerticalLayout {
+        // ------------------------------------------------ パネル見出し
+        // 閉じる・固定はパネル単位の操作として、画面の内側に文字付きで大きく置く。画面端の側は余白を多めにとる
+        // 並べ方・取り込む・設定はアイコンだけ（名前はヒントで出す。FHD の幅で詰まるため、2026-12-06 ユーザー回答）
+        Rectangle {
+            height: root.detached ? 0px : 44px;
+            visible: !root.detached;
+            background: Look.hover-fill;
+            HorizontalLayout {
+                padding-left: root.inner-left ? 6px : 14px;
+                padding-right: root.inner-left ? 14px : 6px;
+                padding-top: 5px;
+                padding-bottom: 5px;
+                spacing: 4px;
+                if root.inner-left: ToolButton { glyph: "\u{E711}"; label: "閉じる"; height: 34px; clicked => { root.close-panel(); } }
+                if root.inner-left: ToolButton { glyph: root.pinned ? "\u{E840}" : "\u{E718}"; label: root.pinned ? "固定中" : "固定"; tip: "開いたままにする（次に開くと解除）"; checked: root.pinned; height: 34px; clicked => { root.toggle-pin(); } }
+                if root.inner-left: VSep { y: 8px; }
+                // タイトルの領域（ボタンの間の空き）をダブルクリックすると固定／解除（C# 版と同じ）
+                Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    Text { width: parent.width; height: parent.height; text: "ExploLauncher"; vertical-alignment: center; font-weight: 600; color: Palette.foreground; overflow: elide; }
+                    TouchArea { double-clicked => { root.toggle-pin(); } }
+                }
+                // サイドバー（お気に入り・フォルダー）の開閉（設定の ShowFavorites に保存）
+                ToolButton {
+                    glyph: root.show-sidebar ? "\u{E89F}" : "\u{E8A0}";
+                    tip: root.show-sidebar ? "サイドバーを隠す" : "サイドバーを出す";
+                    width: 34px;
+                    height: 34px;
+                    clicked => { root.toggle-sidebar(); }
+                }
+                if root.arrange != 1: ToolButton {
+                    glyph: root.side-by-side ? "\u{F57C}" : "\u{E745}";
+                    tip: !root.side-fits ? "ペインが 1 つか、左右に並べる幅が足りません" : root.side-by-side ? "左右に並べる（押すと上下に積む）" : "上下に積む（押すと左右に並べる）";
+                    width: 34px;
+                    height: 34px;
+                    enabled: root.side-fits;
+                    clicked => { root.toggle-side-by-side(); }
+                }
+                import-button := ToolButton {
+                    glyph: "\u{E8B5}";
+                    tip: "エクスプローラーを取り込む";
+                    width: 34px;
+                    height: 34px;
+                    enabled: root.can-import;
+                    clicked => {
+                        root.explorers-requested();
+                        import-popup.show();
+                    }
+                }
+                ToolButton { glyph: "\u{E713}"; tip: "設定"; width: 34px; height: 34px; clicked => { root.open-settings(); } }
+                if !root.inner-left: VSep { y: 8px; }
+                if !root.inner-left: ToolButton { glyph: root.pinned ? "\u{E840}" : "\u{E718}"; label: root.pinned ? "固定中" : "固定"; tip: "開いたままにする（次に開くと解除）"; checked: root.pinned; height: 34px; clicked => { root.toggle-pin(); } }
+                if !root.inner-left: ToolButton { glyph: "\u{E711}"; label: "閉じる"; height: 34px; clicked => { root.close-panel(); } }
+            }
+            // 開いているエクスプローラーの一覧。取り込み先を「選択中のペイン」か「新しいペイン（分割）」から選ぶ
+            import-popup := PopupWindow {
+                x: min(max(0px, import-button.x + import-button.width - 440px), root.width - 440px);
+                y: import-button.y + import-button.height + 4px;
+                width: 440px;
+                // 取り込めない行を押しても閉じない。開いたときは明示的に閉じる
+                close-policy: close-on-click-outside;
+                Rectangle {
+                    background: Palette.background;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Palette.border;
+                    drop-shadow-blur: 16px;
+                    drop-shadow-color: #0007;
+                    VerticalLayout {
+                        padding: 6px;
+                        Text { text: "開いているエクスプローラーを取り込む（押すと選択中のペインで開く）"; font-size: 12px; font-weight: 600; color: Palette.foreground; opacity: Look.secondary; height: 28px; vertical-alignment: center; overflow: elide; }
+                        if root.explorers.length == 0: Text {
+                            text: "開いているエクスプローラーはありません";
+                            height: 36px;
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                            color: Palette.foreground;
+                            opacity: Look.secondary;
+                        }
+                        for w[i] in root.explorers: Rectangle {
+                            height: 44px;
+                            // 行を押すと選択中のペインで開く。当たり判定は先に置き、上に重なるボタンがクリックを受け取れるようにする
+                            owta := TouchArea {
+                                enabled: w.enabled;
+                                clicked => {
+                                    // 先に取り込みを頼んでから閉じる（閉じると一覧の行が消え、その後の処理が届かない）
+                                    root.import-explorer(i, false);
+                                    import-popup.close();
+                                }
+                            }
+                            RowBackground { hover: owta.has-hover; }
+                            HorizontalLayout {
+                                // 取り込めない場所（ホーム・ギャラリー等）は薄く出す
+                                opacity: w.enabled ? 1 : 0.4;
+                                padding-left: 10px;
+                                padding-right: 4px;
+                                spacing: 8px;
+                                Image { source: w.icon; width: 16px; height: 16px; y: (parent.height - self.height) / 2; }
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    min-width: 80px;
+                                    Text { text: w.label; overflow: elide; color: Palette.foreground; }
+                                    Text { text: w.path; overflow: elide; font-size: 11px; color: Palette.foreground; opacity: Look.secondary; }
+                                }
+                                ToolButton {
+                                    glyph: "\u{E710}";
+                                    tip: "新しいペインに分割して開く";
+                                    y: 6px;
+                                    height: 32px;
+                                    enabled: w.enabled && root.pane-count < 4;
+                                    clicked => {
+                                        // 先に取り込みを頼んでから閉じる（閉じると一覧の行が消え、その後の処理が届かない）
+                                        root.import-explorer(i, true);
+                                        import-popup.close();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ------------------------------------------------ 操作系（アクティブなペインに対して働く）
+        // 背景はコマンドバーと同じ色（テーマのコマンドバーの色。パンくずの行とコマンドバーを 1 つの帯に見せる）
+        Rectangle {
+            background: Look.bar-bg;
+            HorizontalLayout {
+                padding-left: root.inner-left ? 6px : 14px;
+                padding-right: root.inner-left ? 14px : 6px;
+                padding-top: 6px;
+                spacing: 2px;
+                ToolButton { glyph: "\u{E72B}"; tip: "戻る (Alt+←)"; enabled: root.can-back; height: 32px; clicked => { root.back(); } }
+                ToolButton { glyph: "\u{E72A}"; tip: "進む (Alt+→)"; enabled: root.can-fwd; height: 32px; clicked => { root.forward(); } }
+                ToolButton { glyph: "\u{E74A}"; tip: "上の階層へ (Alt+↑)"; enabled: root.can-up; height: 32px; clicked => { root.up(); } }
+                ToolButton { glyph: "\u{E72C}"; tip: "最新の情報に更新 (F5)"; height: 32px; clicked => { root.refresh(); } }
+                Rectangle { width: 4px; }
+                Breadcrumb {
+                    crumbs: root.crumbs;
+                    root-icon: root.root-icon;
+                    path: root.path;
+                    crumb-clicked(i) => { root.crumb-clicked(i); }
+                    crumb-menu(i, x, y) => { root.crumb-menu(i, x, y); }
+                    overflow-menu(x, y) => { root.overflow-menu(x, y); }
+                    path-entered(p) => { root.navigate(p); root.focus-list(); }
+                }
+                Rectangle { width: 4px; }
+                // フォルダー内検索。アイコンを押すと入力欄が出る（Esc か × で閉じる）
+                if !root.searching && root.show-search: ToolButton { glyph: "\u{E721}"; label: "検索"; tip: "フォルダー内を検索"; height: 32px; clicked => { root.search-focus = true; root.searching = true; } }
+                if root.searching: FocusScope {
+                    width: 220px;
+                    key-pressed(ev) => {
+                        if ev.text == Key.Escape {
+                            root.close-search();
+                            return accept;
+                        }
+                        reject
+                    }
+                    HorizontalLayout {
+                        spacing: 2px;
+                        LineEdit {
+                            height: 32px;
+                            horizontal-stretch: 1;
+                            placeholder-text: "フォルダー内を検索";
+                            text <=> root.search-text;
+                            // ボタンで開いたときだけフォーカスを移す（ペインを切り替えて、絞り込み中のペインの検索欄を出し直したときは移さない）
+                            init => {
+                                if root.search-focus {
+                                    root.search-focus = false;
+                                    self.focus();
+                                }
+                            }
+                            edited(t) => { root.search-changed(t); }
+                            accepted => { root.focus-list(); }
+                            // アプリのメニューでフォーカスが移ったら、閉じたときにこの欄へ戻す（選択していれば全体を選び直す）
+                            property <bool> keep;
+                            property <bool> had-sel;
+                            property <bool> menu-shown: MenuApi.shown;
+                            changed has-selection => { if !MenuApi.shown { self.had-sel = self.has-selection; } }
+                            changed has-focus => { if !self.has-focus && MenuApi.shown { self.keep = true; } }
+                            changed menu-shown => {
+                                if !self.menu-shown && self.keep {
+                                    self.keep = false;
+                                    self.focus();
+                                    if self.had-sel { self.select-all(); }
+                                }
+                            }
+                        }
+                        ToolButton { height: 32px; glyph: "\u{E711}"; glyph-size: 10px; tip: "検索を閉じる (Esc)"; clicked => { root.close-search(); } }
+                    }
+                }
+            }
+        }
+
+        // ------------------------------------------------ コマンドバー
+        // 機能ごとにまとめて区切り線で分ける。まだ動かないもの（フェーズ 2 の後半で入れる）は押せない状態で置く
+        Rectangle {
+            height: 38px;
+            clip: true;
+            min-width: 0px;
+            background: Look.bar-bg;
+            // x・y・幅を指定して、並びの幅がパネルの大きさの計算に入らないようにする（「ペインを追加」の文字の判定で binding loop になるため）
+            HorizontalLayout {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                padding-left: root.inner-left ? 6px : 14px;
+                padding-right: root.inner-left ? 14px : 6px;
+                padding-top: 2px;
+                padding-bottom: 4px;
+                spacing: 2px;
+                // 並びは設定（コマンドバーの構成）どおり。「…」の中のものはメニューで出す
+                // 幅を測るため 1 つの並びにまとめる（「ペインを追加」の文字を出せるかの判定に使う）
+                bar-items := HorizontalLayout {
+                spacing: 2px;
+                for b in root.bar-items: BarButton {
+                    item: b;
+                    in-folder: root.in-folder;
+                    has-selection: root.has-selection;
+                    single-selection: root.single-selection;
+                    folders-only: root.folders-only;
+                    can-paste: root.can-paste;
+                    can-undo: root.can-undo;
+                    can-redo: root.can-redo;
+                    open-icon: root.open-icon;
+                    run(id, x, y) => { root.command(id, x, y); }
+                }
+                if root.has-more: ToolButton { glyph: "\u{E712}"; tip: "その他の操作"; clicked => { root.more-menu(self.absolute-position.x, self.absolute-position.y + self.height); } }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                // 最大 4 つ。開くフォルダーはアクティブなペインと同じ。幅が足りなければ「＋」だけにする（2026-12-06 ユーザー要望）
+                if !root.detached: ToolButton {
+                    glyph: "\u{E710}";
+                    label: parent.width - 20px - 4px - bar-items.preferred-width >= add-measure.preferred-width ? "ペインを追加" : "";
+                    tip: "ペインを追加（最大 4 つ）";
+                    enabled: root.pane-count < 4;
+                    clicked => { root.add-pane(); }
+                }
+            }
+            // 「ペインを追加」を文字付きで出したときの幅を測る（見えない）
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: 0px;
+                height: 0px;
+                visible: false;
+                add-measure := ToolButton { glyph: "\u{E710}"; label: "ペインを追加"; }
+            }
+        }
+
+        // ------------------------------------------------ サイドバーとペイン
+        // ペインの左右の隙間はそろえる（画面端の側と同じ 14px。スクロールバーが端に張り付かないよう）。
+        // サイドバーは常に左なので、左の余白はサイドバーを出しているときだけ内側／画面端で変える
+        // 切り離したウィンドウは余白を付けず、一覧をウィンドウいっぱいに広げる
+        HorizontalLayout {
+            padding-left: root.detached ? 0px : root.show-sidebar && root.inner-left ? 6px : 14px;
+            padding-right: root.detached ? 0px : 14px;
+            // コマンドバーとの間も、下の余白とそろえる
+            padding-top: root.detached ? 0px : 8px;
+            padding-bottom: root.detached ? 0px : 8px;
+            spacing: 0px;
+
+            // 位置をドロップ判定に使うので、出さないときも消さずに幅 0 にする
+            favs-area := Rectangle {
+                width: root.show-sidebar ? root.sidebar-width : 0px;
+                visible: root.show-sidebar;
+                border-radius: 6px;
+                // 行の無い所へのドロップは枠全体を強調する（行の上は行を強調する）
+                background: root.drop-favs && root.drop-fav-row < 0 ? Look.drop.with-alpha(0.15) : Look.sidebar-bg;
+                border-width: root.drop-favs && root.drop-fav-row < 0 ? 2px : 0px;
+                border-color: Look.drop;
+                side := Sidebar {
+                    favs: root.favs;
+                    tree: root.tree;
+                    tree-open <=> root.tree-open;
+                    fav-rename-index: root.fav-rename-index;
+                    fav-rename-text: root.fav-rename-text;
+                    fav-rename-sel-end: root.fav-rename-sel-end;
+                    drop-favs: root.drop-favs;
+                    drop-fav-row: root.drop-fav-row;
+                    wrap: root.wrap-favs;
+                }
+            }
+            // サイドバーとペインの境目。ドラッグで幅を変える（幅はペインの右の余白と同じ）
+            if root.show-sidebar: Rectangle {
+                width: 14px;
+                background: wta.has-hover || wta.pressed ? Look.hover-fill : transparent;
+                wta := TouchArea {
+                    mouse-cursor: MouseCursor.col-resize;
+                    pointer-event(ev) => {
+                        if ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left {
+                            root.sidebar-resized(root.sidebar-width);
+                        }
+                    }
+                    moved => {
+                        if self.pressed {
+                            // 境目も一緒に動くので、押した所からのずれを足していく（ペインの境目と同じ）
+                            root.sidebar-width = min(max(140px, root.sidebar-width + self.mouse-x - self.pressed-x), max(140px, root.width - 420px));
+                        }
+                    }
+                }
+            }
+
+            // ペイン（最大 4 つ）。枠は固定で持ち、使っている枠を並び順の位置に置く
+            area := Rectangle {
+                horizontal-stretch: 1;
+                min-width: 240px;
+                p0 := PaneView {
+                    slot: 0;
+                    info: root.panes[0];
+                    rows: root.rows0;
+                    visible: self.info.pos >= 0;
+                    active: root.active-slot == 0;
+                    reorder-target: root.drag-slot >= 0 && root.drag-slot != 0 && root.drag-to == self.info.pos;
+                    reorder-preview: root.preview-at(self.info.pos);
+                    closable: root.pane-count > 1;
+                    pane-count: root.pane-count;
+                    side: root.side;
+                    detached: root.detached;
+                    col-date: root.col-date;
+                    col-kind: root.col-kind;
+                    col-size: root.col-size;
+                    x: root.gx(self.info.pos);
+                    y: root.gy(self.info.pos);
+                    width: root.gw(self.info.pos);
+                    height: root.gh(self.info.pos);
+                    animate x, y, width, height { duration: root.anim; easing: ease-out; }
+                    header-drag(x, y) => { root.drag-over(0, x, y); }
+                    header-drop(x, y) => { root.drag-end(0, self.info.pos, x, y); }
+                }
+                p1 := PaneView {
+                    slot: 1;
+                    info: root.panes[1];
+                    rows: root.rows1;
+                    visible: self.info.pos >= 0;
+                    active: root.active-slot == 1;
+                    reorder-target: root.drag-slot >= 0 && root.drag-slot != 1 && root.drag-to == self.info.pos;
+                    reorder-preview: root.preview-at(self.info.pos);
+                    closable: root.pane-count > 1;
+                    pane-count: root.pane-count;
+                    side: root.side;
+                    detached: root.detached;
+                    col-date: root.col-date;
+                    col-kind: root.col-kind;
+                    col-size: root.col-size;
+                    x: root.gx(self.info.pos);
+                    y: root.gy(self.info.pos);
+                    width: root.gw(self.info.pos);
+                    height: root.gh(self.info.pos);
+                    animate x, y, width, height { duration: root.anim; easing: ease-out; }
+                    header-drag(x, y) => { root.drag-over(1, x, y); }
+                    header-drop(x, y) => { root.drag-end(1, self.info.pos, x, y); }
+                }
+                p2 := PaneView {
+                    slot: 2;
+                    info: root.panes[2];
+                    rows: root.rows2;
+                    visible: self.info.pos >= 0;
+                    active: root.active-slot == 2;
+                    reorder-target: root.drag-slot >= 0 && root.drag-slot != 2 && root.drag-to == self.info.pos;
+                    reorder-preview: root.preview-at(self.info.pos);
+                    closable: root.pane-count > 1;
+                    pane-count: root.pane-count;
+                    side: root.side;
+                    detached: root.detached;
+                    col-date: root.col-date;
+                    col-kind: root.col-kind;
+                    col-size: root.col-size;
+                    x: root.gx(self.info.pos);
+                    y: root.gy(self.info.pos);
+                    width: root.gw(self.info.pos);
+                    height: root.gh(self.info.pos);
+                    animate x, y, width, height { duration: root.anim; easing: ease-out; }
+                    header-drag(x, y) => { root.drag-over(2, x, y); }
+                    header-drop(x, y) => { root.drag-end(2, self.info.pos, x, y); }
+                }
+                p3 := PaneView {
+                    slot: 3;
+                    info: root.panes[3];
+                    rows: root.rows3;
+                    visible: self.info.pos >= 0;
+                    active: root.active-slot == 3;
+                    reorder-target: root.drag-slot >= 0 && root.drag-slot != 3 && root.drag-to == self.info.pos;
+                    reorder-preview: root.preview-at(self.info.pos);
+                    closable: root.pane-count > 1;
+                    pane-count: root.pane-count;
+                    side: root.side;
+                    detached: root.detached;
+                    col-date: root.col-date;
+                    col-kind: root.col-kind;
+                    col-size: root.col-size;
+                    x: root.gx(self.info.pos);
+                    y: root.gy(self.info.pos);
+                    width: root.gw(self.info.pos);
+                    height: root.gh(self.info.pos);
+                    animate x, y, width, height { duration: root.anim; easing: ease-out; }
+                    header-drag(x, y) => { root.drag-over(3, x, y); }
+                    header-drop(x, y) => { root.drag-end(3, self.info.pos, x, y); }
+                }
+                // 境目（位置 k と k+1 の間）。ドラッグで大きさを変える
+                for k in 3: Rectangle {
+                    visible: k < root.pane-count - 1;
+                    x: root.side ? root.off(k + 1) - root.gap : 0;
+                    y: root.side ? 0 : root.off(k + 1) - root.gap;
+                    animate x, y { duration: root.anim; easing: ease-out; }
+                    width: root.side ? root.gap : area.width;
+                    height: root.side ? area.height : root.gap;
+                    background: sta.has-hover || sta.pressed ? Look.hover-fill : transparent;
+                    sta := TouchArea {
+                        mouse-cursor: root.side ? MouseCursor.col-resize : MouseCursor.row-resize;
+                        // ダブルクリックで大きさを均等にする
+                        double-clicked => { root.equalize(); }
+                        changed pressed => { root.resizing = self.pressed; }
+                        moved => {
+                            if self.pressed {
+                                root.resize(k, (root.side ? self.mouse-x - self.pressed-x : self.mouse-y - self.pressed-y) / root.avail);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // パネルの内側の境目。ドラッグでパネルの幅（上下に出すときは高さ）を変える。
+    // ウィンドウごと動くので、位置は Rust 側でカーソルの位置から決める（切り離したウィンドウは OS の枠で変える）
+    if !root.detached: Rectangle {
+        property <bool> side: root.panel-edge <= 1;
+        x: root.panel-edge == 1 ? root.width - self.width : 0px;
+        y: root.panel-edge == 2 ? root.height - self.height : 0px;
+        width: self.side ? 6px : root.width;
+        height: self.side ? root.height : 6px;
+        background: pta.pressed ? Look.hover-fill : transparent;
+        pta := TouchArea {
+            mouse-cursor: parent.side ? MouseCursor.col-resize : MouseCursor.row-resize;
+            pointer-event(ev) => {
+                if ev.button == PointerEventButton.left {
+                    if ev.kind == PointerEventKind.down {
+                        root.panel-resize(0);
+                    } else if ev.kind == PointerEventKind.up {
+                        root.panel-resize(2);
+                    }
+                }
+            }
+            moved => {
+                if self.pressed {
+                    root.panel-resize(1);
+                }
+            }
+        }
+    }
+
+    // 設定画面（パネル全体に重ねる）
+    if root.settings-open: SettingsView {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+    }
+
+    // アプリのメニュー（いちばん上に重ねる）
+    if MenuApi.shown: MenuLayer {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+    }
+}

@@ -1,0 +1,368 @@
+// サイドバー（お気に入りとフォルダーツリー）。見た目はモック（mock/ui/panel.slint の Sidebar）に合わせる。
+// お気に入りとツリーは 1 つのスクロール領域に上から詰めて並べる
+import { ScrollView, Palette } from "std-widgets.slint";
+import { Look, Glyph, RowBackground, SectionHeader } from "common.slint";
+import { RenameBox } from "pane.slint";
+
+/// お気に入りの 1 行（開いているグループの中身だけを並べたもの）
+export struct FavRow {
+    indent: int,
+    /// グループの見出しか（グループは開閉し、フォルダーは押すと開く）
+    group: bool,
+    expanded: bool,
+    label: string,
+    path: string,
+    icon: image,
+    /// 色の印（グループは小さな丸、フォルダーはラベル付きの印）
+    has-tint: bool,
+    tint: color,
+    tag: string,
+    /// アクティブなペインで開いているフォルダー
+    selected: bool,
+}
+
+/// フォルダーツリーの 1 行（開いている階層の中身だけを並べたもの）
+export struct TreeRow {
+    indent: int,
+    label: string,
+    icon: image,
+    expandable: bool,
+    expanded: bool,
+    /// アクティブなペインで開いているフォルダー（現在地はお気に入り側で強く示すので、こちらは縦線だけ）
+    selected: bool,
+    /// ドラッグ中のドロップ先
+    drop: bool,
+}
+
+/// サイドバーの操作。行の番号は表示している行（FavRow・TreeRow の並び）の番号
+export global SideApi {
+    callback fav-click(int);
+    /// お気に入りの行のダブルクリック（ファイルを開く）
+    callback fav-double-click(int);
+    /// お気に入りの行の中ボタン（フォルダーなら新しいペインで開く）
+    callback fav-middle-click(int);
+    /// 右クリック（行の番号。-1 は行の無い所）と、メニューを出す位置
+    callback fav-context(int, length, length);
+    /// ドラッグでの並べ替え: 動かす行、先の行（-1 は末尾）、0=前・1=後・2=グループの中
+    callback fav-move(int, int, int);
+    /// ドラッグ中にサイドバーの外に出た（ペインの強調用。ウィンドウ内の座標）、外で離した、やめた
+    callback fav-drag-over(length, length);
+    callback fav-drop-out(int, length, length);
+    callback fav-drag-end();
+    callback fav-rename-done(string, bool);
+    /// 見出しの ＋（今のフォルダーを追加）
+    callback fav-add-current();
+    callback tree-click(int);
+    callback tree-toggle(int);
+    callback tree-context(int);
+    /// フォルダーの見出しを開閉した
+    callback tree-shown(bool);
+}
+
+// 色の印＋短いラベル（色だけに頼らない）
+component Tag inherits Rectangle {
+    in property <string> text;
+    in property <color> tint;
+    height: 18px;
+    border-radius: 9px;
+    background: root.tint.with-alpha(0.22);
+    border-width: 1px;
+    border-color: root.tint.with-alpha(0.7);
+    HorizontalLayout {
+        padding-left: 7px;
+        padding-right: 7px;
+        Text { text: root.text; font-size: 11px; vertical-alignment: center; color: Palette.foreground; }
+    }
+}
+
+component FavItem inherits Rectangle {
+    in property <FavRow> item;
+    in property <int> index;
+    /// ドラッグでの並べ替えの印: 0=なし、1=前、2=後、3=中へ（外からのドロップの強調にも使う）
+    in property <int> marker;
+    in property <bool> renaming;
+    in property <string> rename-text;
+    in property <int> rename-sel-end;
+    /// 長い名前を 2 行まで折り返す
+    in property <bool> wrap;
+    callback down(int, length, length);
+    callback drag(int, length, length);
+    callback up(int, length, length);
+    property <bool> pressing;
+    property <length> sx;
+    property <length> sy;
+    height: root.wrap ? Look.tree-row-height + 16px : Look.tree-row-height;
+    // グループ見出しは選択の表現と紛れないよう、塗りつぶさずに太字と小さな色の丸で示す
+    RowBackground { selected: root.item.selected; hover: ta.has-hover; }
+    if root.marker == 3: Rectangle {
+        border-radius: 4px;
+        border-width: 2px;
+        border-color: Look.drop;
+        background: Look.drop.with-alpha(0.15);
+    }
+    if root.marker == 1 || root.marker == 2: Rectangle {
+        x: 4px + root.item.indent * 14px;
+        y: root.marker == 1 ? 0px : parent.height - 2px;
+        width: parent.width - self.x - 4px;
+        height: 2px;
+        background: Look.drop;
+    }
+    HorizontalLayout {
+        padding-left: 6px + root.item.indent * 14px;
+        padding-right: 6px;
+        spacing: 6px;
+        if root.item.group: Glyph { width: 14px; text: root.item.expanded ? "\u{E70D}" : "\u{E76C}"; font-size: 8px; opacity: 0.6; }
+        if root.item.group: Rectangle {
+            width: 8px;
+            height: 8px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            background: root.item.tint;
+        }
+        if !root.item.group: Image { source: root.item.icon; width: 16px; height: 16px; y: (parent.height - self.height) / 2; }
+        // 文字の枠は行の高さを超えないようにして中央に置く（枠ごと中央ぞろえにすると、3 行以上になる名前の先頭が上へはみ出して見えない）
+        Rectangle {
+            horizontal-stretch: 1;
+            Text {
+                width: parent.width;
+                height: min(self.preferred-height, parent.height);
+                y: (parent.height - self.height) / 2;
+                text: root.item.label;
+                vertical-alignment: top;
+                overflow: elide;
+                wrap: root.wrap ? TextWrap.word-wrap : TextWrap.no-wrap;
+                font-weight: root.item.group || root.item.selected ? 600 : 400;
+                // 名前の変更中は隠す（入力欄の背景は半透明）
+                color: root.renaming ? transparent : Palette.foreground;
+            }
+        }
+        if !root.item.group && root.item.has-tint && root.item.tag != "": Tag { y: (parent.height - self.height) / 2; text: root.item.tag; tint: root.item.tint; }
+        if !root.item.group && root.item.has-tint && root.item.tag == "": Rectangle {
+            width: 8px;
+            height: 8px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            background: root.item.tint;
+        }
+    }
+    ta := TouchArea {
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                root.pressing = true;
+                root.sx = self.mouse-x;
+                root.sy = self.mouse-y;
+                root.down(root.index, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            } else if ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left {
+                if root.pressing {
+                    root.pressing = false;
+                    root.up(root.index, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                }
+            } else if ev.kind == PointerEventKind.up && ev.button == PointerEventButton.right {
+                SideApi.fav-context(root.index, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            } else if ev.kind == PointerEventKind.up && ev.button == PointerEventButton.middle && !root.pressing {
+                SideApi.fav-middle-click(root.index);
+            }
+        }
+        double-clicked => { SideApi.fav-double-click(root.index); }
+        moved => {
+            if root.pressing {
+                root.drag(root.index, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
+    // 名前の変更の入力欄（アイコンの右から）
+    if root.renaming: RenameBox {
+        x: 6px + root.item.indent * 14px + (root.item.group ? 34px : 22px) - 4px;
+        y: 2px;
+        width: parent.width - self.x - 4px;
+        height: parent.height - 4px;
+        text: root.rename-text;
+        sel-end: root.rename-sel-end;
+        done(t, ok, k) => { SideApi.fav-rename-done(t, ok); }
+    }
+}
+
+component TreeItem inherits Rectangle {
+    in property <TreeRow> item;
+    in property <int> index;
+    height: Look.tree-row-height;
+    RowBackground { selected: root.item.selected; weak: true; hover: ta.has-hover; }
+    if root.item.drop: Rectangle {
+        border-radius: 4px;
+        border-width: 2px;
+        border-color: Look.drop;
+        background: Look.drop.with-alpha(0.15);
+    }
+    ta := TouchArea {
+        clicked => { SideApi.tree-click(root.index); }
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.up && ev.button == PointerEventButton.right { SideApi.tree-context(root.index); }
+        }
+    }
+    HorizontalLayout {
+        padding-left: 4px + root.item.indent * 14px;
+        padding-right: 6px;
+        spacing: 4px;
+        // 開閉の印は押せる（行のほかの所は、そのフォルダーを開く）
+        Rectangle {
+            width: 16px;
+            if root.item.expandable: Glyph { text: root.item.expanded ? "\u{E70D}" : "\u{E76C}"; font-size: 8px; opacity: cta.has-hover ? 1 : 0.6; }
+            // 印の無い（開いて中が空だった）フォルダーも押せば閉じる。次に開くときに読み直す
+            cta := TouchArea {
+                clicked => { SideApi.tree-toggle(root.index); }
+            }
+        }
+        Image { source: root.item.icon; width: 16px; height: 16px; y: (parent.height - self.height) / 2; }
+        Text {
+            text: root.item.label;
+            vertical-alignment: center;
+            overflow: elide;
+            color: Palette.foreground;
+            horizontal-stretch: 1;
+        }
+    }
+}
+
+// 行き先はお気に入りが中心。フォルダーツリーは既定で閉じておく
+export component Sidebar inherits Rectangle {
+    in property <[FavRow]> favs;
+    in property <[TreeRow]> tree;
+    in-out property <bool> tree-open;
+    /// 名前を変更中のお気に入りの行（-1 はなし）と、入力欄の初期値
+    in property <int> fav-rename-index: -1;
+    in property <string> fav-rename-text;
+    in property <int> fav-rename-sel-end;
+    /// 外からのドロップの強調: お気に入りの行（-1 は行の無い所）
+    in property <bool> drop-favs;
+    in property <int> drop-fav-row: -1;
+    // ドロップ先の判定に使う（ウィンドウ内の論理座標）
+    out property <length> fav-list-y: fav-list.absolute-position.y;
+    out property <length> tree-list-y: tree-list.absolute-position.y;
+    out property <length> tree-head-y: tree-head.absolute-position.y;
+    out property <bool> favs-open: fav-head.expanded;
+    /// お気に入りの長い名前を折り返すか（行は 2 行分の高さにそろえる）
+    in property <bool> wrap;
+    out property <length> fav-row-h: root.wrap ? Look.tree-row-height + 16px : Look.tree-row-height;
+
+    // ---- ドラッグでの並べ替え
+    property <int> drag-from: -1;
+    property <bool> dragging;
+    property <length> drag-sx;
+    property <length> drag-sy;
+    property <int> drag-target: -1;
+    property <int> drag-mode;
+    property <bool> drag-out;
+
+    function drag-down(i: int, ax: length, ay: length) {
+        root.drag-from = i;
+        root.dragging = false;
+        root.drag-sx = ax;
+        root.drag-sy = ay;
+    }
+    function drag-move(i: int, ax: length, ay: length) {
+        if !root.dragging {
+            if abs(ax - root.drag-sx) <= 5px && abs(ay - root.drag-sy) <= 5px { return; }
+            root.dragging = true;
+        }
+        let out = ax < root.absolute-position.x || ax >= root.absolute-position.x + root.width;
+        // サイドバーへ戻ったら、ペインの強調を消す
+        if root.drag-out && !out { SideApi.fav-drag-end(); }
+        root.drag-out = out;
+        if root.drag-out {
+            root.drag-target = -1;
+            SideApi.fav-drag-over(ax, ay);
+            return;
+        }
+        let h = root.fav-row-h;
+        let rel = (ay - fav-list.absolute-position.y) / h;
+        let idx = floor(rel);
+        if idx < 0 {
+            root.drag-target = 0;
+            root.drag-mode = 0;
+        } else if idx >= root.favs.length {
+            root.drag-target = -1;
+            root.drag-mode = 1;
+        } else {
+            let f = rel - idx;
+            root.drag-target = idx;
+            root.drag-mode = root.favs[idx].group ? (f < 0.25 ? 0 : f > 0.75 ? 1 : 2) : (f < 0.5 ? 0 : 1);
+        }
+    }
+    function drag-up(i: int, ax: length, ay: length) {
+        if !root.dragging {
+            root.drag-from = -1;
+            SideApi.fav-click(i);
+            return;
+        }
+        root.dragging = false;
+        if root.drag-out {
+            SideApi.fav-drop-out(root.drag-from, ax, ay);
+        } else if root.drag-target != root.drag-from {
+            SideApi.fav-move(root.drag-from, root.drag-target, root.drag-mode);
+        }
+        SideApi.fav-drag-end();
+        root.drag-from = -1;
+        root.drag-target = -1;
+        root.drag-out = false;
+    }
+
+    ScrollView {
+        VerticalLayout {
+            padding: 4px;
+            spacing: 0px;
+            alignment: start;
+            fav-head := SectionHeader {
+                title: "お気に入り";
+                action-glyph: "\u{E710}";
+                action-tip: "今のフォルダーを追加";
+                action => { SideApi.fav-add-current(); }
+            }
+            fav-list := VerticalLayout {
+                // 閉じているときは高さ 0（位置はドロップの判定に使う）
+                if fav-head.expanded: VerticalLayout {
+                    for f[i] in root.favs: FavItem {
+                        item: f;
+                        index: i;
+                        renaming: i == root.fav-rename-index;
+                        rename-text: root.fav-rename-text;
+                        rename-sel-end: root.fav-rename-sel-end;
+                        wrap: root.wrap;
+                        marker: root.dragging && !root.drag-out && i == root.drag-target ? root.drag-mode + 1
+                            : root.drop-favs && i == root.drop-fav-row ? 3 : 0;
+                        down(i, x, y) => { root.drag-down(i, x, y); }
+                        drag(i, x, y) => { root.drag-move(i, x, y); }
+                        up(i, x, y) => { root.drag-up(i, x, y); }
+                    }
+                }
+            }
+            if fav-head.expanded && root.favs.length == 0: Text {
+                text: "フォルダーをここへドロップすると追加できます";
+                font-size: 12px;
+                wrap: word-wrap;
+                color: Palette.foreground;
+                opacity: Look.secondary;
+            }
+            // 行の無い所（右クリックでメニュー）
+            Rectangle {
+                height: 10px;
+                TouchArea {
+                    pointer-event(ev) => {
+                        if ev.kind == PointerEventKind.up && ev.button == PointerEventButton.right {
+                            SideApi.fav-context(-1, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                        }
+                    }
+                }
+            }
+            tree-head := SectionHeader {
+                title: "フォルダー";
+                expanded <=> root.tree-open;
+                toggled(open) => { SideApi.tree-shown(open); }
+            }
+            tree-list := VerticalLayout {
+                if root.tree-open: VerticalLayout {
+                    for t[i] in root.tree: TreeItem { item: t; index: i; }
+                }
+            }
+        }
+    }
+}

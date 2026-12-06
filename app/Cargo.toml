@@ -1,0 +1,60 @@
+[package]
+name = "explolauncher"
+version = "1.0.1"
+edition = "2021"
+description = "ExploLauncher（Rust + Slint 版）。画面端から引き出すペイン型ファイラー"
+
+# C# 版と置き換えて使えるよう、exe 名を合わせる
+[[bin]]
+name = "ExploLauncher"
+path = "src/main.rs"
+
+[build-dependencies]
+slint-build = "=1.19.1"
+# exe にアイコンとバージョン情報を入れる（build.rs）
+winresource = "0.1"
+
+[dependencies]
+# アクセント色を変えるのに Slint の内部の関数（i-slint-core）を使うので、版を固定する。上げるときは accent.rs を確かめる
+slint = { version = "=1.19.1", features = ["raw-window-handle-06"] }
+i-slint-core = "=1.19.1"
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# アップデートで、ダウンロードしたインストーラーを照合する（update.rs）
+sha2 = "0.10"
+windows-core = "0.62"
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+strip = true

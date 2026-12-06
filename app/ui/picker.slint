@@ -1,0 +1,179 @@
+// ファイルピッカー拡張の一覧（開く／保存のダイアログの横に出す別のウィンドウ）。
+// 見た目はサイドバーのお気に入りに合わせる。位置・大きさ・表示は Rust 側（picker.rs）で決める
+import { ScrollView, Palette } from "std-widgets.slint";
+import { Look, Glyph, ToolButton } from "common.slint";
+
+/// 一覧の 1 行（見出しか、フォルダー）
+export struct PickerRow {
+    header: bool,
+    label: string,
+    path: string,
+    icon: image,
+    /// 見出しの色の丸（お気に入りのグループ）
+    has-tint: bool,
+    tint: color,
+    /// 見出しの記号（Segoe Fluent Icons。空なら出さない）
+    glyph: string,
+}
+
+component PickerItem inherits Rectangle {
+    in property <PickerRow> item;
+    /// 先頭の見出しか（上の区切り線を出さない）
+    in property <bool> first;
+    callback clicked();
+    height: root.item.header ? (root.first ? 26px : 34px) : Look.tree-row-height;
+    // 節の区切り（2 つ目以降の見出しの上に細い線）
+    if root.item.header && !root.first: Rectangle {
+        x: 4px;
+        y: 4px;
+        width: parent.width - 8px;
+        height: 1px;
+        background: Palette.border;
+    }
+    // フォルダーの行: マウスを乗せるとアクセント色の薄い面と、左端の縦線
+    if !root.item.header: Rectangle {
+        border-radius: 4px;
+        background: ta.pressed ? Palette.accent-background.with-alpha(0.28)
+            : ta.has-hover ? Palette.accent-background.with-alpha(0.14) : transparent;
+        animate background { duration: 90ms; }
+        if ta.has-hover: Rectangle {
+            x: 0px;
+            y: (parent.height - self.height) / 2;
+            width: 3px;
+            height: min(16px, parent.height - 8px);
+            border-radius: 1.5px;
+            background: Palette.accent-background;
+        }
+    }
+    HorizontalLayout {
+        padding-top: root.item.header && !root.first ? 8px : 0px;
+        padding-left: root.item.header ? 4px : 10px;
+        padding-right: 6px;
+        spacing: 6px;
+        if root.item.header && root.item.has-tint: Rectangle {
+            width: 16px;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: root.item.tint;
+            }
+        }
+        if root.item.header && !root.item.has-tint && root.item.glyph != "": Glyph {
+            text: root.item.glyph;
+            width: 16px;
+            font-size: 12px;
+            color: Palette.accent-background;
+        }
+        if !root.item.header: Image { source: root.item.icon; width: 16px; height: 16px; y: (parent.height - self.height) / 2; }
+        Text {
+            horizontal-stretch: 1;
+            text: root.item.label;
+            vertical-alignment: center;
+            overflow: elide;
+            font-size: root.item.header ? 12px : 13px;
+            font-weight: root.item.header ? 600 : 400;
+            color: root.item.header ? Palette.accent-background : Palette.foreground;
+        }
+    }
+    ta := TouchArea {
+        enabled: !root.item.header;
+        clicked => { root.clicked(); }
+    }
+    if !root.item.header: Tooltip { text: @markdown("\{root.item.path}"); }
+}
+
+export component PickerWindow inherits Window {
+    title: "移動先";
+    no-frame: true;
+    always-on-top: true;
+    preferred-width: 260px;
+    preferred-height: 480px;
+    background: Look.panel-bg;
+    default-font-family: Look.font-family != "" ? Look.font-family : "Segoe UI Variable Text";
+    default-font-size: 13px;
+
+    // テーマ: 1=ライト、2=ダーク（パネルと同じ）
+    in property <int> theme-mode;
+    changed theme-mode => { root.apply-theme(); }
+    init => { root.apply-theme(); }
+    function apply-theme() {
+        Palette.color-scheme = root.theme-mode == 1 ? ColorScheme.light : root.theme-mode == 2 ? ColorScheme.dark : ColorScheme.unknown;
+    }
+
+    in property <[PickerRow]> rows;
+    /// 移せなかったときなどの知らせ（空なら出さない）
+    in property <string> message;
+    callback pick(int);
+    callback refresh();
+    callback dismiss();
+
+    // 枠線と角丸は OS（DWM）で付ける（app/picker.rs の prepare）
+    Rectangle {
+        background: Look.sidebar-bg;
+        VerticalLayout {
+            // 見出しの帯: 上端にアクセント色の線
+            Rectangle {
+                height: 44px;
+                Rectangle {
+                    y: 0px;
+                    height: 2px;
+                    background: @linear-gradient(90deg, Palette.accent-background 0%, Palette.accent-background.with-alpha(0.2) 100%);
+                }
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 6px;
+                    padding-top: 2px;
+                    spacing: 6px;
+                    // 記号はアクセント色の丸の中に白抜きで
+                    Rectangle {
+                        width: 24px;
+                        height: 24px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 6px;
+                        background: Palette.accent-background;
+                        Glyph { text: "\u{E8B7}"; font-size: 13px; color: Palette.accent-foreground; }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "移動先";
+                        vertical-alignment: center;
+                        font-size: 14px;
+                        font-weight: 600;
+                        color: Palette.foreground;
+                    }
+                    ToolButton { glyph: "\u{E72C}"; glyph-size: 12px; tip: "一覧を取り直す"; height: 28px; y: (parent.height - self.height) / 2; clicked => { root.refresh(); } }
+                    ToolButton { glyph: "\u{E711}"; glyph-size: 11px; tip: "閉じる（次のダイアログで出します）"; height: 28px; y: (parent.height - self.height) / 2; clicked => { root.dismiss(); } }
+                }
+            }
+            VerticalLayout {
+                padding: 6px;
+                padding-top: 4px;
+                spacing: 4px;
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        alignment: start;
+                        for r[i] in root.rows: PickerItem {
+                            item: r;
+                            first: i == 0;
+                            clicked => { root.pick(i); }
+                        }
+                        if root.rows.length == 0: Text {
+                            text: "フォルダーがありません";
+                            horizontal-alignment: center;
+                            color: Palette.foreground;
+                            opacity: Look.secondary;
+                        }
+                    }
+                }
+                if root.message != "": Text {
+                    text: root.message;
+                    wrap: word-wrap;
+                    font-size: 12px;
+                    color: #e05555;
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,694 @@
+// ペイン（一覧 1 つ分）。見た目はモック（mock/ui/panel.slint の Pane）に合わせる。
+// ペインは最大 4 つ。パネルは 4 つの枠を固定で持ち、使っている枠だけを並び順の位置に出す
+import { ListView, Palette } from "std-widgets.slint";
+import { Look, Glyph, RowBackground, ToolButton } from "common.slint";
+import { MenuApi } from "menu.slint";
+
+export struct FileRow {
+    name: string,
+    date: string,
+    size: string,
+    /// 種類（種類の列を出しているときだけ入れる）
+    kind: string,
+    icon: image,
+    /// 大アイコン表示のアイコン（サムネイル）。大アイコン表示のときだけ入れる
+    big-icon: image,
+    selected: bool,
+    hidden: bool,
+}
+
+/// ペインごとの表示内容（Rust 側が枠ごとに書く）
+export struct PaneInfo {
+    /// 並び順（0 から）。-1 は使っていない枠
+    pos: int,
+    title: string,
+    /// ステータス欄: 件数、選択数と合計サイズ、お知らせ（エラー等。あれば件数の代わりに出す）
+    count-text: string,
+    selection-text: string,
+    message: string,
+    message-error: bool,
+    /// 名前を変更中の行（-1 はなし）と、入力欄の初期値・選択範囲
+    rename-index: int,
+    rename-text: string,
+    rename-sel-end: int,
+    /// 並べ替えの列（0=名前、1=更新日時、2=サイズ、3=種類）と向き
+    sort-col: int,
+    sort-desc: bool,
+    /// ドロップ先として一覧全体を強調するか、ドロップ先のフォルダーの行（-1 はなし）
+    drop-list: bool,
+    drop-row: int,
+    /// 表示の段階（0＝詳細、1〜4＝小・中・大・特大アイコン）
+    view: int,
+}
+
+/// 一覧の領域（ウィンドウ内の論理座標）と、アイコン表示の列の数・1 つ分の大きさ
+export struct ListGeom {
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    cols: int,
+    tile-w: length,
+    tile-h: length,
+}
+
+/// ペインの操作。第 1 引数は枠の番号
+export global PaneApi {
+    callback activate(int);
+    callback key(int, string, bool, bool, bool) -> bool;
+    callback clear-selection(int);
+    callback sort-by(int, int);
+    callback row-down(int, int, PointerEvent);
+    callback row-up(int, int, PointerEvent);
+    callback row-drag(int, int, bool);
+    callback row-open(int, int);
+    callback row-context(int, int);
+    /// 行を中ボタンで押した（フォルダーなら新しいペインで開く）
+    callback row-middle(int, int);
+    callback rename-done(int, int, string, bool, bool);
+    /// 見出しの「開く」ボタン（切り離して開く／標準エクスプローラーで開く を選ぶメニューを出す位置）
+    callback open-menu(int, length, length);
+    /// 見出しのドラッグで並び順を変える（枠、移す先の位置）
+    callback move-pane(int, int);
+    /// 見出しをウィンドウの外へドラッグしている、外で離した（パネルでは切り離し、切り離したウィンドウではパネルへ戻す）
+    callback drag-outside(int);
+    callback drop-outside(int);
+    /// 見出しのボタンで、同じフォルダーを新しいペインに複製して開く
+    callback duplicate(int);
+    /// 見出しの × でペインを閉じる
+    callback close(int);
+    /// 見出しのボタンで、ペインの大きさを均等にする
+    callback equalize();
+    /// 見出しをドラッグ中、カーソルの横に出す説明（0=出さない、1=切り離す、2=入れ替える）
+    callback drag-label(int);
+    /// 右下のボタンで表示を切り替える（段階。-1 はアイコン表示を設定の大きさで）
+    callback set-view(int, int);
+}
+
+// ------------------------------------------------------------ 名前の変更の入力欄（行の名前の位置に重ねる）
+// Enter・ほかの場所を押す で確定、Esc で取り消し（エクスプローラーと同じ）
+export component RenameBox inherits Rectangle {
+    in property <string> text;
+    /// 最初に選ぶ範囲の終わり（バイト位置。拡張子の前まで）
+    in property <int> sel-end;
+    /// 確定したか、Enter・Esc で終えたか（ほかの場所を押して終えたときは false）
+    callback done(string, bool, bool);
+    property <bool> finished;
+    border-radius: 3px;
+    border-width: 1px;
+    border-color: Palette.accent-background;
+    background: Palette.control-background;
+    FocusScope {
+        key-pressed(ev) => {
+            if ev.text == Key.Escape {
+                root.finish(input.text, false, true);
+                return accept;
+            }
+            reject
+        }
+        input := TextInput {
+            x: 4px;
+            width: parent.width - 8px;
+            height: parent.height;
+            vertical-alignment: center;
+            text: root.text;
+            color: Palette.foreground;
+            selection-background-color: Palette.selection-background;
+            selection-foreground-color: Palette.selection-foreground;
+            single-line: true;
+            init => {
+                self.focus();
+                self.set-selection-offsets(0, root.sel-end);
+            }
+            accepted => { root.finish(self.text, true, true); }
+            // アプリのメニューを出してフォーカスが移ったときは終えない（閉じたらこの欄へ戻す）
+            changed has-focus => {
+                if !self.has-focus && !MenuApi.shown { root.finish(self.text, true, false); }
+            }
+        }
+    }
+    // メニューを出す前の選択範囲（フォーカスが外れると選択が消えるので、戻すときに入れ直す）
+    property <int> sel-anchor: 0;
+    property <int> sel-cursor: root.sel-end;
+    property <int> cur-anchor: input.anchor-position-byte-offset;
+    property <int> cur-cursor: input.cursor-position-byte-offset;
+    changed cur-anchor => { if !MenuApi.shown { root.sel-anchor = root.cur-anchor; } }
+    changed cur-cursor => { if !MenuApi.shown { root.sel-cursor = root.cur-cursor; } }
+    property <bool> menu-shown: MenuApi.shown;
+    changed menu-shown => {
+        if !root.menu-shown && !root.finished {
+            input.focus();
+            input.set-selection-offsets(root.sel-anchor, root.sel-cursor);
+        }
+    }
+    function finish(t: string, ok: bool, by-key: bool) {
+        if !root.finished {
+            root.finished = true;
+            root.done(t, ok, by-key);
+        }
+    }
+}
+
+// ------------------------------------------------------------ 一覧の 1 行
+
+component Row inherits Rectangle {
+    in property <FileRow> item;
+    in property <int> index;
+    /// 名前の変更中か（入力欄の初期値と選択範囲）
+    in property <bool> renaming;
+    /// ドラッグ中のドロップ先（フォルダーの行）
+    in property <bool> drop-target;
+    in property <string> rename-text;
+    in property <int> rename-sel-end;
+    /// 出す列（名前のほか）
+    in property <bool> col-date;
+    in property <bool> col-kind;
+    in property <bool> col-size;
+    /// 名前の列より右の列の幅の合計（間を含む）
+    property <length> right-cols: (root.col-date ? 120px : 0) + (root.col-kind ? 128px : 0) + (root.col-size ? 84px : 0);
+    callback rename-done(int, string, bool, bool);
+    callback down(int, PointerEvent);
+    callback up(int, PointerEvent);
+    callback drag(int, bool);
+    callback open(int);
+    callback context(int);
+    callback middle(int);
+    // 押下中のボタン（0=なし、1=左、2=右）と、押した位置
+    property <int> button: 0;
+    property <length> sx;
+    property <length> sy;
+    height: Look.row-height;
+    RowBackground { selected: root.item.selected; hover: ta.has-hover; }
+    if root.drop-target: Rectangle {
+        border-radius: 4px;
+        border-width: 2px;
+        border-color: Look.drop;
+        background: Look.drop.with-alpha(0.15);
+    }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+        Image {
+            source: root.item.icon;
+            width: 16px;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
+        }
+        Text {
+            text: root.item.name;
+            overflow: elide;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            // 名前の変更中は隠す（入力欄の背景は半透明なので、元の名前が透けて重なって見える）
+            color: root.renaming ? transparent : Palette.foreground;
+            opacity: root.item.hidden ? 0.55 : 1;
+        }
+        if root.col-date: Text { text: root.item.date; width: 112px; font-size: 12px; vertical-alignment: center; color: Palette.foreground; opacity: Look.secondary; }
+        if root.col-kind: Text { text: root.item.kind; width: 120px; font-size: 12px; overflow: elide; vertical-alignment: center; color: Palette.foreground; opacity: Look.secondary; }
+        if root.col-size: Text { text: root.item.size; width: 76px; font-size: 12px; horizontal-alignment: right; vertical-alignment: center; color: Palette.foreground; opacity: Look.secondary; }
+    }
+    ta := TouchArea {
+        double-clicked => { root.open(root.index); }
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down {
+                if ev.button == PointerEventButton.left || ev.button == PointerEventButton.right {
+                    root.button = ev.button == PointerEventButton.left ? 1 : 2;
+                    root.sx = self.mouse-x;
+                    root.sy = self.mouse-y;
+                    root.down(root.index, ev);
+                }
+            } else if ev.kind == PointerEventKind.move {
+                if root.button != 0 && (abs(self.mouse-x - root.sx) > 5px || abs(self.mouse-y - root.sy) > 5px) {
+                    // OS のドラッグはモーダルで、離した通知が来ないので先に状態を戻す
+                    let right = root.button == 2;
+                    root.button = 0;
+                    root.drag(root.index, right);
+                }
+            } else if ev.kind == PointerEventKind.up {
+                if root.button == 2 && ev.button == PointerEventButton.right {
+                    root.context(root.index);
+                } else if root.button == 1 && ev.button == PointerEventButton.left {
+                    root.up(root.index, ev);
+                } else if root.button == 0 && ev.button == PointerEventButton.middle {
+                    root.middle(root.index);
+                }
+                root.button = 0;
+            }
+        }
+    }
+    // 名前の列に重ねる（左余白 10 + アイコン 16 + 間 8、右はほかの列の手前まで）
+    if root.renaming: RenameBox {
+        x: 30px;
+        y: 2px;
+        width: parent.width - 30px - root.right-cols - 10px;
+        height: parent.height - 4px;
+        text: root.rename-text;
+        sel-end: root.rename-sel-end;
+        done(t, ok, k) => { root.rename-done(root.index, t, ok, k); }
+    }
+}
+
+// ------------------------------------------------------------ アイコン表示の 1 つ分（アイコンの下に名前を 2 行まで）
+// 押し方・ドラッグ・右クリックは詳細表示の行（Row）と同じ
+
+component Tile inherits Rectangle {
+    in property <FileRow> item;
+    in property <int> index;
+    in property <length> icon-size;
+    in property <bool> renaming;
+    in property <bool> drop-target;
+    in property <string> rename-text;
+    in property <int> rename-sel-end;
+    callback rename-done(int, string, bool, bool);
+    callback down(int, PointerEvent);
+    callback up(int, PointerEvent);
+    callback drag(int, bool);
+    callback open(int);
+    callback context(int);
+    callback middle(int);
+    property <int> button: 0;
+    property <length> sx;
+    property <length> sy;
+    // 面と選択の線は詳細表示と同じ見た目（左端の線は出さず、面だけ）
+    Rectangle {
+        x: 2px;
+        y: 2px;
+        width: parent.width - 4px;
+        height: parent.height - 4px;
+        border-radius: 6px;
+        background: root.item.selected ? Look.selected-fill : ta.has-hover ? Look.hover-fill : transparent;
+        border-width: root.item.selected ? 1px : 0px;
+        border-color: Palette.accent-background.with-alpha(0.6);
+    }
+    if root.drop-target: Rectangle {
+        x: 2px;
+        y: 2px;
+        width: parent.width - 4px;
+        height: parent.height - 4px;
+        border-radius: 6px;
+        border-width: 2px;
+        border-color: Look.drop;
+        background: Look.drop.with-alpha(0.15);
+    }
+    Image {
+        x: (parent.width - self.width) / 2;
+        y: 8px;
+        width: root.icon-size;
+        height: root.icon-size;
+        source: root.item.big-icon;
+        image-fit: contain;
+        opacity: root.item.hidden ? 0.55 : 1;
+    }
+    Text {
+        x: 6px;
+        y: 8px + root.icon-size + 4px;
+        width: parent.width - 12px;
+        height: parent.height - self.y - 4px;
+        text: root.item.name;
+        font-size: 12px;
+        wrap: word-wrap;
+        overflow: elide;
+        horizontal-alignment: center;
+        vertical-alignment: top;
+        color: root.renaming ? transparent : Palette.foreground;
+        opacity: root.item.hidden ? 0.55 : 1;
+    }
+    ta := TouchArea {
+        double-clicked => { root.open(root.index); }
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down {
+                if ev.button == PointerEventButton.left || ev.button == PointerEventButton.right {
+                    root.button = ev.button == PointerEventButton.left ? 1 : 2;
+                    root.sx = self.mouse-x;
+                    root.sy = self.mouse-y;
+                    root.down(root.index, ev);
+                }
+            } else if ev.kind == PointerEventKind.move {
+                if root.button != 0 && (abs(self.mouse-x - root.sx) > 5px || abs(self.mouse-y - root.sy) > 5px) {
+                    let right = root.button == 2;
+                    root.button = 0;
+                    root.drag(root.index, right);
+                }
+            } else if ev.kind == PointerEventKind.up {
+                if root.button == 2 && ev.button == PointerEventButton.right {
+                    root.context(root.index);
+                } else if root.button == 1 && ev.button == PointerEventButton.left {
+                    root.up(root.index, ev);
+                } else if root.button == 0 && ev.button == PointerEventButton.middle {
+                    root.middle(root.index);
+                }
+                root.button = 0;
+            }
+        }
+    }
+    if root.item.name != "" && !root.renaming: Tooltip { text: @markdown("\{root.item.name}"); }
+    if root.renaming: RenameBox {
+        x: 2px;
+        y: 8px + root.icon-size + 2px;
+        width: parent.width - 4px;
+        height: 26px;
+        text: root.rename-text;
+        sel-end: root.rename-sel-end;
+        done(t, ok, k) => { root.rename-done(root.index, t, ok, k); }
+    }
+}
+
+// 列見出し。押すとその列で並べ替える（もう一度押すと逆順）。並べ替え中の列に矢印を出す
+component ColumnHeader inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+    in property <bool> desc;
+    in property <bool> right;
+    callback clicked();
+    border-radius: 4px;
+    background: hta.has-hover ? Look.hover-fill : transparent;
+    HorizontalLayout {
+        spacing: 4px;
+        alignment: root.right ? end : start;
+        Text { text: root.text; font-size: 12px; vertical-alignment: center; color: Palette.foreground; opacity: Look.secondary; }
+        if root.active: Glyph { text: root.desc ? "\u{E70D}" : "\u{E70E}"; font-size: 8px; opacity: 0.7; width: 10px; }
+    }
+    hta := TouchArea { clicked => { root.clicked(); } }
+}
+
+// ------------------------------------------------------------ ペイン
+
+export component PaneView inherits Rectangle {
+    in property <int> slot;
+    in property <PaneInfo> info;
+    in property <[FileRow]> rows;
+    in property <bool> active;
+    /// 見出しのドラッグで、ここへ移そうとしている
+    in property <bool> reorder-target;
+    /// 見出しのドラッグ中、ここで離したときにこの位置に来るペインのフォルダー名（空なら出さない）
+    in property <string> reorder-preview;
+    /// 閉じられるか（ペインが 2 つ以上のとき。見出しに × を出す）
+    in property <bool> closable;
+    /// 出す列（名前のほか）
+    in property <bool> col-date: true;
+    in property <bool> col-kind;
+    in property <bool> col-size: true;
+    in-out property <length> scroll-y;
+    out property <length> list-x: list-area.absolute-position.x;
+    out property <length> list-y: list-area.absolute-position.y;
+    out property <length> list-width: list-area.width;
+    out property <length> list-height: list-area.height;
+    /// アイコン表示のアイコンの大きさと 1 つ分の大きさ（名前は 2 行まで。小さいアイコンでも名前が読める幅にする）
+    property <length> tile-icon: root.info.view == 1 ? 32px : root.info.view == 2 ? 48px : root.info.view == 4 ? 128px : 64px;
+    out property <length> tile-w: max(76px, self.tile-icon + 36px);
+    out property <length> tile-h: self.tile-icon + 52px;
+    /// アイコン表示の列の数（一覧の幅から決まる。右端はスクロールバーの分を空ける）
+    out property <int> grid-cols: max(1, floor((list-area.width - 2 * Look.tile-margin - 12px) / self.tile-w));
+    /// ペインの数、左右に並べているか（見出しの移動ボタンの向き）、切り離したウィンドウか（枠を出さない）
+    in property <int> pane-count: 1;
+    in property <bool> side;
+    in property <bool> detached;
+    /// 見出しをドラッグしている（ウィンドウ内の座標）、離した
+    callback header-drag(length, length);
+    callback header-drop(length, length);
+
+    public function focus-list() {
+        keys.focus();
+    }
+
+    border-radius: root.detached ? 0px : 6px;
+    border-width: root.info.drop-list || root.reorder-target ? 2px : root.detached ? 0px : 1px;
+    border-color: root.info.drop-list || root.reorder-target ? Look.drop : root.active ? Palette.accent-background : Palette.border;
+    background: Look.pane-bg;
+    clip: true;
+
+    VerticalLayout {
+        // 細い見出し（番号とフォルダー名）。アクティブなペインは塗りと太字で示す。
+        // 右のボタンで移動・大きさの均等化・開く・閉じる。ドラッグで並び順を変える（パネルの外で離すと切り離す）
+        Rectangle {
+            height: 30px;
+            background: root.active ? Look.selected-fill : transparent;
+            // 押す・ドラッグ・右クリックを受ける（× ボタンが上で押せるよう、先に置く）
+            hta := TouchArea {
+                property <bool> dragging;
+                property <length> sx;
+                property <length> sy;
+                mouse-cursor: self.dragging ? MouseCursor.move : MouseCursor.default;
+                pointer-event(ev) => {
+                    if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                        self.sx = self.mouse-x;
+                        self.sy = self.mouse-y;
+                        self.dragging = false;
+                        PaneApi.activate(root.slot);
+                    } else if ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left {
+                        if self.dragging {
+                            self.dragging = false;
+                            root.header-drop(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                        }
+                    } else if ev.kind == PointerEventKind.up && ev.button == PointerEventButton.right {
+                        PaneApi.activate(root.slot);
+                    }
+                }
+                moved => {
+                    if self.pressed && (self.dragging || abs(self.mouse-x - self.sx) > 5px || abs(self.mouse-y - self.sy) > 5px) {
+                        self.dragging = true;
+                        root.header-drag(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                    }
+                }
+            }
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 4px;
+                spacing: 8px;
+                Text {
+                    text: root.info.pos + 1;
+                    font-size: 11px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    color: root.active ? Palette.accent-background : Palette.foreground;
+                    opacity: root.active ? 1 : 0.7;
+                }
+                Text { text: root.info.title; vertical-alignment: center; overflow: elide; font-weight: root.active ? 600 : 400; color: Palette.foreground; horizontal-stretch: 1; }
+                // 前へ・後ろへ移す（左右に並べているときは左右、積んでいるときは上下）
+                if root.info.pos > 0: ToolButton {
+                    glyph: root.side ? "\u{E76B}" : "\u{E70E}";
+                    glyph-size: 11px;
+                    tip: root.side ? "左へ移動" : "上へ移動";
+                    height: 24px;
+                    width: 26px;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { PaneApi.move-pane(root.slot, root.info.pos - 1); }
+                }
+                if root.info.pos >= 0 && root.info.pos + 1 < root.pane-count: ToolButton {
+                    glyph: root.side ? "\u{E76C}" : "\u{E70D}";
+                    glyph-size: 11px;
+                    tip: root.side ? "右へ移動" : "下へ移動";
+                    height: 24px;
+                    width: 26px;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { PaneApi.move-pane(root.slot, root.info.pos + 1); }
+                }
+                if root.pane-count > 1: ToolButton {
+                    glyph: "\u{E9A6}";
+                    glyph-size: 12px;
+                    tip: "大きさを均等にする";
+                    height: 24px;
+                    width: 26px;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { PaneApi.equalize(); }
+                }
+                // 複製: 同じフォルダーを新しいペインで開く（ペインを増やせるときだけ。切り離したウィンドウでは出さない）
+                if !root.detached && root.pane-count < 4: ToolButton {
+                    glyph: "\u{E8C8}";
+                    glyph-size: 12px;
+                    tip: "新しいペインに複製";
+                    height: 24px;
+                    width: 26px;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { PaneApi.duplicate(root.slot); }
+                }
+                // 開く: 切り離して開く／標準エクスプローラーで開く（切り離したウィンドウでは標準エクスプローラーだけ）
+                ToolButton {
+                    glyph: "\u{EC50}";
+                    glyph-size: 12px;
+                    tip: root.detached ? "標準エクスプローラーで開く" : "開く（切り離して開く／標準エクスプローラーで開く）";
+                    height: 24px;
+                    width: 26px;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { PaneApi.open-menu(root.slot, self.absolute-position.x, self.absolute-position.y + self.height); }
+                }
+                if root.closable: ToolButton {
+                    glyph: "\u{E711}";
+                    glyph-size: 10px;
+                    tip: "ペインを閉じる";
+                    height: 24px;
+                    min-width: 26px;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { PaneApi.close(root.slot); }
+                }
+            }
+        }
+        // 列見出し
+        Rectangle {
+            height: 26px;
+            HorizontalLayout {
+                padding-left: 36px;
+                padding-right: 26px;
+                spacing: 8px;
+                ColumnHeader { text: "名前"; horizontal-stretch: 1; active: root.info.sort-col == 0; desc: root.info.sort-desc; clicked => { PaneApi.sort-by(root.slot, 0); } }
+                if root.col-date: ColumnHeader { text: "更新日時"; width: 112px; active: root.info.sort-col == 1; desc: root.info.sort-desc; clicked => { PaneApi.sort-by(root.slot, 1); } }
+                if root.col-kind: ColumnHeader { text: "種類"; width: 120px; active: root.info.sort-col == 3; desc: root.info.sort-desc; clicked => { PaneApi.sort-by(root.slot, 3); } }
+                if root.col-size: ColumnHeader { text: "サイズ"; width: 76px; right: true; active: root.info.sort-col == 2; desc: root.info.sort-desc; clicked => { PaneApi.sort-by(root.slot, 2); } }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: Palette.border; }
+        }
+        // 一覧（ListView は見えている行だけを作る）
+        list-area := Rectangle {
+            vertical-stretch: 1;
+            keys := FocusScope {
+                key-pressed(ev) => {
+                    PaneApi.key(root.slot, ev.text, ev.modifiers.alt, ev.modifiers.control, ev.modifiers.shift) ? EventResult.accept : EventResult.reject
+                }
+                TouchArea {
+                    // 行の無いところを押したら選択解除
+                    pointer-event(ev) => {
+                        if ev.kind == PointerEventKind.down { PaneApi.clear-selection(root.slot); keys.focus(); }
+                    }
+                }
+                // アイコン表示: 1 段に grid-cols 個ずつ並べる（ListView は見えている段だけを作る）
+                if root.info.view > 0: ListView {
+                    content-y <=> root.scroll-y;
+                    for r in ceil(root.rows.length / root.grid-cols): Rectangle {
+                        height: root.tile-h;
+                        for c in min(root.grid-cols, root.rows.length - r * root.grid-cols): Tile {
+                            x: Look.tile-margin + c * root.tile-w;
+                            width: root.tile-w;
+                            height: root.tile-h;
+                            icon-size: root.tile-icon;
+                            item: root.rows[r * root.grid-cols + c];
+                            index: r * root.grid-cols + c;
+                            renaming: self.index == root.info.rename-index;
+                            drop-target: self.index == root.info.drop-row;
+                            rename-text: root.info.rename-text;
+                            rename-sel-end: root.info.rename-sel-end;
+                            rename-done(idx, t, ok, k) => { PaneApi.rename-done(root.slot, idx, t, ok, k); }
+                            down(idx, ev) => { keys.focus(); PaneApi.row-down(root.slot, idx, ev); }
+                            up(idx, ev) => { PaneApi.row-up(root.slot, idx, ev); }
+                            drag(idx, right) => { PaneApi.row-drag(root.slot, idx, right); }
+                            open(idx) => { PaneApi.row-open(root.slot, idx); }
+                            context(idx) => { PaneApi.row-context(root.slot, idx); }
+                            middle(idx) => { PaneApi.row-middle(root.slot, idx); }
+                        }
+                    }
+                }
+                if root.info.view == 0: ListView {
+                    content-y <=> root.scroll-y;
+                    for row[i] in root.rows: Row {
+                        item: row;
+                        index: i;
+                        renaming: i == root.info.rename-index;
+                        drop-target: i == root.info.drop-row;
+                        rename-text: root.info.rename-text;
+                        rename-sel-end: root.info.rename-sel-end;
+                        col-date: root.col-date;
+                        col-kind: root.col-kind;
+                        col-size: root.col-size;
+                        rename-done(idx, t, ok, k) => { PaneApi.rename-done(root.slot, idx, t, ok, k); }
+                        down(idx, ev) => { keys.focus(); PaneApi.row-down(root.slot, idx, ev); }
+                        up(idx, ev) => { PaneApi.row-up(root.slot, idx, ev); }
+                        drag(idx, right) => { PaneApi.row-drag(root.slot, idx, right); }
+                        open(idx) => { PaneApi.row-open(root.slot, idx); }
+                        context(idx) => { PaneApi.row-context(root.slot, idx); }
+                        middle(idx) => { PaneApi.row-middle(root.slot, idx); }
+                    }
+                }
+                if root.rows.length == 0: Text {
+                    y: 24px;
+                    text: "このフォルダーは空です。";
+                    horizontal-alignment: center;
+                    color: Palette.foreground;
+                    opacity: Look.secondary;
+                }
+            }
+            // 見出しのドラッグ中: ここで離すとこの位置に来るペインのフォルダー名
+            if root.reorder-preview != "": Rectangle {
+                width: min(parent.width - 16px, pv.preferred-width + 32px);
+                height: 44px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 8px;
+                background: Look.pane-bg.with-alpha(0.92);
+                border-width: 1px;
+                border-color: Look.drop;
+                pv := Text {
+                    text: root.reorder-preview;
+                    font-size: 15px;
+                    font-weight: 600;
+                    overflow: elide;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    color: Palette.foreground;
+                    width: parent.width - 32px;
+                }
+            }
+        }
+        // ステータス（件数 ｜ 選択数と合計サイズ。お知らせがあれば件数の代わりに出す）
+        // エラーは、文字は通常の色のまま、欄を薄い赤で塗り、左に赤い丸の「!」を付ける（赤い文字はテーマによって読みにくいため）
+        Rectangle {
+            height: 24px;
+            background: Look.hover-fill;
+            if root.info.message != "" && root.info.message-error: Rectangle { background: #c42b1c.with-alpha(0.18); }
+            if root.info.message != "" && root.info.message-error: Rectangle { x: 0px; width: 3px; background: #c42b1c; }
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 8px;
+                if root.info.message != "" && root.info.message-error: Rectangle {
+                    width: 16px;
+                    height: 16px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 8px;
+                    background: #c42b1c;
+                    Text { text: "!"; font-size: 11px; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                // 収まらないお知らせは、マウスを乗せると全文をヒントで出す
+                if root.info.message != "": Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: root.info.message;
+                        font-size: 12px;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        color: Palette.foreground;
+                        opacity: root.info.message-error ? 1 : Look.secondary;
+                    }
+                    Tooltip { text: @markdown("\{root.info.message}"); }
+                }
+                if root.info.message == "": Text { text: root.info.count-text; font-size: 12px; vertical-alignment: center; color: Palette.foreground; opacity: Look.secondary; }
+                if root.info.message == "" && root.info.selection-text != "": Text { text: "｜"; font-size: 12px; vertical-alignment: center; color: Palette.foreground; opacity: 0.4; }
+                if root.info.message == "" && root.info.selection-text != "": Text { text: root.info.selection-text; font-size: 12px; vertical-alignment: center; color: Palette.foreground; opacity: Look.secondary; }
+                if root.info.message == "": Rectangle { horizontal-stretch: 1; }
+                // 表示の切り替え（エクスプローラーと同じく右下）
+                ToolButton {
+                    glyph: "\u{E8FD}";
+                    glyph-size: 12px;
+                    tip: "詳細（Ctrl+Shift+5）";
+                    checked: root.info.view == 0;
+                    height: 22px;
+                    min-width: 26px;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { PaneApi.set-view(root.slot, 0); }
+                }
+                ToolButton {
+                    glyph: "\u{F0E2}";
+                    glyph-size: 12px;
+                    tip: "アイコン（Ctrl+Shift+1〜4 で特大・大・中・小、一覧の上で Ctrl+ホイールでも大きさを変えられます）";
+                    checked: root.info.view > 0;
+                    height: 22px;
+                    min-width: 26px;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { PaneApi.set-view(root.slot, -1); }
+                }
+            }
+        }
+    }
+}

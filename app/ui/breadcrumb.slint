@@ -1,0 +1,180 @@
+// パンくず（モック mock/ui/panel.slint の Breadcrumb を元に、クリックとパスの直接入力を足したもの）。
+// 収まらないときはルート側の階層から省き、先頭に « を出す（エクスプローラーと同じ）。
+// 階層の何も無いところを押すと、パスを直接入力できる欄に切り替わる
+import { LineEdit, Palette } from "std-widgets.slint";
+import { Look, Glyph } from "common.slint";
+import { MenuApi } from "menu.slint";
+
+component Crumb inherits Rectangle {
+    in property <string> text;
+    in property <bool> last;
+    callback clicked();
+    /// › を押した。メニューを出す位置（ウィンドウ内の座標。› の左下）
+    callback chevron-clicked(length, length);
+    HorizontalLayout {
+        spacing: 0px;
+        Rectangle {
+            border-radius: 4px;
+            background: cta.has-hover ? Look.hover-fill : transparent;
+            HorizontalLayout {
+                padding-left: 6px;
+                padding-right: root.last ? 2px : 4px;
+                Text { text: root.text; vertical-alignment: center; color: Palette.foreground; font-weight: root.last ? 600 : 400; }
+            }
+            cta := TouchArea { clicked => { root.clicked(); } }
+        }
+        // › を押すと、その階層の中のフォルダーを選べる（エクスプローラーと同じ）
+        if !root.last: chev := Rectangle {
+            width: 14px;
+            border-radius: 4px;
+            background: gta.has-hover ? Look.hover-fill : transparent;
+            Glyph { text: "\u{E76C}"; font-size: 9px; opacity: 0.6; }
+            gta := TouchArea {
+                clicked => { root.chevron-clicked(chev.absolute-position.x, chev.absolute-position.y + chev.height); }
+            }
+        }
+    }
+}
+
+// パンくずの 1 階層ぶんの枠。「この階層から末尾までを並べた幅」が収まるときだけ表示する
+// （Slint では文字幅を直接測れないので、見えない並びを作ってその幅を使う）。末尾の階層は常に表示する
+component CrumbSlot {
+    in property <[string]> crumbs;
+    in property <int> index;
+    in property <length> avail;
+    callback clicked(int);
+    callback chevron-clicked(int, length, length);
+    property <bool> shown: root.index == root.crumbs.length - 1 || rest.preferred-width <= root.avail;
+    // 幅を測るだけの並び（レイアウト自体には visible が効かないので、非表示の枠に入れる）
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 0px;
+        height: 0px;
+        visible: false;
+        rest := HorizontalLayout {
+            for c[k] in root.crumbs: HorizontalLayout {
+                if k >= root.index: Crumb { text: c; last: k == root.crumbs.length - 1; }
+            }
+        }
+    }
+    // 枠は中身の大きさを自動では持たないので、表示する階層の幅を明示する（隠すときは 0）
+    width: root.shown ? crumb.preferred-width : 0px;
+    crumb := Crumb {
+        x: 0px;
+        width: parent.width;
+        height: parent.height;
+        visible: root.shown;
+        text: root.crumbs[root.index];
+        last: root.index == root.crumbs.length - 1;
+        clicked => { root.clicked(root.index); }
+        chevron-clicked(x, y) => { root.chevron-clicked(root.index, x, y); }
+    }
+}
+
+// 省いた階層があることを示す «。押すと上の階層を選べる
+component OverflowCrumb inherits Rectangle {
+    callback clicked(length, length);
+    width: 24px;
+    border-radius: 4px;
+    background: ota.has-hover ? Look.hover-fill : transparent;
+    Text { text: "«"; font-size: 15px; color: Palette.foreground; opacity: 0.8; vertical-alignment: center; horizontal-alignment: center; }
+    ota := TouchArea { clicked => { root.clicked(root.absolute-position.x, root.absolute-position.y + root.height); } }
+}
+
+export component Breadcrumb inherits Rectangle {
+    in property <[string]> crumbs;
+    in property <image> root-icon;
+    /// 直接入力欄に出す今のパス
+    in property <string> path;
+    callback crumb-clicked(int);
+    /// 階層の › を押した（階層の番号と、メニューを出す位置）
+    callback crumb-menu(int, length, length);
+    /// « を押した（メニューを出す位置）
+    callback overflow-menu(length, length);
+    callback path-entered(string);
+    in-out property <bool> editing;
+    // 検索欄（Fluent の LineEdit は 32px）と高さをそろえる
+    height: 32px;
+    min-width: 60px;
+    horizontal-stretch: 1;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: root.editing ? Palette.accent-background : Palette.border;
+    background: Palette.control-background;
+    clip: true;
+    property <length> avail: self.width - 10px;
+    property <bool> overflow: all.preferred-width > root.avail - 22px;
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 0px;
+        height: 0px;
+        visible: false;
+        all := HorizontalLayout {
+            for c[k] in root.crumbs: Crumb { text: c; last: k == root.crumbs.length - 1; }
+        }
+    }
+    if !root.editing: TouchArea {
+        // 階層の無いところを押したら、パスの直接入力に切り替える
+        clicked => { root.editing = true; }
+    }
+    // x を指定して、枠の大きさの計算から外す（枠の幅 → 表示する階層 → 枠の幅、の循環を断つ）
+    if !root.editing: HorizontalLayout {
+        x: 0px;
+        width: parent.width;
+        height: parent.height;
+        padding-left: 4px;
+        alignment: start;
+        Image { source: root.root-icon; width: 16px; height: 16px; y: (parent.height - self.height) / 2; }
+        Rectangle { width: 4px; }
+        if root.overflow: OverflowCrumb { clicked(x, y) => { root.overflow-menu(x, y); } }
+        for c[i] in root.crumbs: CrumbSlot {
+            crumbs: root.crumbs;
+            index: i;
+            avail: root.avail - 22px - (root.overflow ? 26px : 0px);
+            clicked(idx) => { root.crumb-clicked(idx); }
+            chevron-clicked(idx, x, y) => { root.crumb-menu(idx, x, y); }
+        }
+    }
+    if root.editing: FocusScope {
+        x: 0px;
+        width: parent.width;
+        height: parent.height;
+        key-pressed(ev) => {
+            if ev.text == Key.Escape {
+                root.editing = false;
+                return accept;
+            }
+            reject
+        }
+        LineEdit {
+            width: parent.width;
+            height: parent.height;
+            text: root.path;
+            placeholder-text: "PC";
+            init => {
+                self.focus();
+                self.select-all();
+            }
+            // ほかの場所を押してフォーカスが外れたら、パンくずの表示に戻す
+            // （アプリのメニューでフォーカスが移ったときは戻さず、閉じたらこの欄へ戻す。選択していれば全体を選び直す）
+            changed has-focus => {
+                if !self.has-focus && !MenuApi.shown { root.editing = false; }
+            }
+            property <bool> had-sel: true;
+            property <bool> menu-shown: MenuApi.shown;
+            changed has-selection => { if !MenuApi.shown { self.had-sel = self.has-selection; } }
+            changed menu-shown => {
+                if !self.menu-shown {
+                    self.focus();
+                    if self.had-sel { self.select-all(); }
+                }
+            }
+            accepted(t) => {
+                root.editing = false;
+                root.path-entered(t);
+            }
+        }
+    }
+}
