@@ -1171,7 +1171,7 @@ dependencies = [
 
 [[package]]
 name = "explolauncher"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "i-slint-core",
  "raw-window-handle",

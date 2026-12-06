@@ -5,7 +5,10 @@
 //! - 通信は WinHTTP（OS のプロキシ設定に従う）。調べるのと落とすのは別のスレッドで行い、結果はメインスレッドへ返す
 //! - リリースには `ExploLauncher-<版>-setup.exe` と `ExploLauncher-<版>-setup.exe.sha256` を載せる（`tools/release.ps1`）
 //! - インストーラーで入れたものでなければ（exe の隣に unins000.exe が無い）、更新はリリースのページを開くだけにする
-//! - 試験用に、環境変数 `EXPLOLAUNCHER_UPDATE_URL` で調べる先（`releases/latest` と同じ形の JSON）を差し替えられる
+//! - 通信先は https の GitHub（api.github.com・github.com・*.githubusercontent.com）だけに限る。リダイレクトの先も確かめる
+//! - ダウンロード先は %TEMP%\ExploLauncher-update の下の、毎回違う名前のフォルダー
+//! - 試験用のビルド（`--features update-test`）だけ、環境変数 `EXPLOLAUNCHER_UPDATE_URL` で調べる先
+//!   （`releases/latest` と同じ形の JSON）を差し替えられ、http://127.0.0.1 も許す。配布するビルドでは効かない
 
 use std::cell::{Cell, RefCell};
 
@@ -73,7 +76,10 @@ fn checked(result: Result<Release, String>, manual: bool) {
 pub fn apply() {
     let Some(rel) = LATEST.with(|l| l.borrow().clone()) else { return };
     if !installed() {
-        let _ = crate::shell::open_path(0, &rel.page);
+        // ページは GitHub のものだけ開く（ShellExecute に任意の文字列を渡さない）
+        if allowed_url(&rel.page) {
+            let _ = crate::shell::open_path(0, &rel.page);
+        }
         crate::app::set_update_state("インストーラーで入れたものではないため、リリースのページを開きました", &rel.version, false);
         return;
     }
@@ -141,10 +147,45 @@ fn parse_release(json: &[u8]) -> Result<Release, String> {
     Ok(Release { version, page: v["html_url"].as_str().unwrap_or_default().to_string(), installer_name, installer_url, sha_url })
 }
 
+fn latest_url() -> String {
+    #[cfg(feature = "update-test")]
+    if let Ok(u) = std::env::var("EXPLOLAUNCHER_UPDATE_URL") {
+        return u;
+    }
+    LATEST_URL.to_string()
+}
+
 fn fetch_latest() -> Result<Release, String> {
-    let url = std::env::var("EXPLOLAUNCHER_UPDATE_URL").unwrap_or_else(|_| LATEST_URL.to_string());
-    let body = http_get(&url).map_err(|e| format!("更新を確認できませんでした: {e}"))?;
-    parse_release(&body)
+    let body = http_get(&latest_url()).map_err(|e| format!("更新を確認できませんでした: {e}"))?;
+    let rel = parse_release(&body)?;
+    if !allowed_url(&rel.installer_url) || !allowed_url(&rel.sha_url) {
+        return Err("リリースのダウンロード先が GitHub ではありません".into());
+    }
+    Ok(rel)
+}
+
+/// 通信してよい URL か（https の GitHub だけ。試験用のビルドでは http://127.0.0.1・localhost も）
+fn allowed_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let host_of = |rest: &str| -> String {
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..end];
+        // 利用者名（@ の前）は認めない
+        if authority.contains('@') {
+            return String::new();
+        }
+        authority.split(':').next().unwrap_or_default().to_string()
+    };
+    if let Some(rest) = lower.strip_prefix("https://") {
+        let host = host_of(rest);
+        return host == "api.github.com" || host == "github.com" || host.ends_with(".githubusercontent.com");
+    }
+    #[cfg(feature = "update-test")]
+    if let Some(rest) = lower.strip_prefix("http://") {
+        let host = host_of(rest);
+        return host == "127.0.0.1" || host == "localhost";
+    }
+    false
 }
 
 /// ハッシュのファイルの先頭の 64 桁の 16 進（`sha256sum` の形にも合う）
@@ -163,8 +204,10 @@ fn download(rel: &Release) -> Result<std::path::PathBuf, String> {
     if actual != expected {
         return Err("ダウンロードしたインストーラーのハッシュが一致しません".into());
     }
-    let dir = download_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // 毎回違う名前のフォルダーに置く（前もって置かれたファイルと取り違えないように。作れなければ止める）
+    let dir = download_dir().join(random_name());
+    std::fs::create_dir_all(download_dir()).map_err(|e| e.to_string())?;
+    std::fs::create_dir(&dir).map_err(|e| format!("作業用のフォルダーを作れませんでした: {e}"))?;
     // 名前はリリースのもの（パスの区切りは入れない）
     let name: String = rel.installer_name.chars().filter(|c| !matches!(c, '\\' | '/' | ':')).collect();
     let path = dir.join(name);
@@ -172,10 +215,25 @@ fn download(rel: &Release) -> Result<std::path::PathBuf, String> {
     Ok(path)
 }
 
+/// 推測しにくいフォルダーの名前（OS の乱数で種を作るハッシュ ＋ 時刻 ＋ プロセス ID）
+fn random_name() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    h.write_u32(std::process::id());
+    let a = h.finish();
+    let mut h2 = std::collections::hash_map::RandomState::new().build_hasher();
+    h2.write_u64(a);
+    format!("{a:016x}{:016x}", h2.finish())
+}
+
 // ------------------------------------------------------------ WinHTTP
 
-/// GET して本文を返す（リダイレクトは WinHTTP が追う。200 以外は失敗）
+/// GET して本文を返す（リダイレクトは WinHTTP が追う。最初と最後の URL がどちらも allowed_url であること。200 以外は失敗）
 fn http_get(url: &str) -> Result<Vec<u8>, String> {
+    if !allowed_url(url) {
+        return Err("通信先が GitHub ではありません".into());
+    }
     use windows::core::{w, PCWSTR, PWSTR};
     use windows::Win32::Networking::WinHttp::*;
 
@@ -232,6 +290,16 @@ fn http_get(url: &str) -> Result<Vec<u8>, String> {
         let _ = WinHttpAddRequestHeaders(request.0, &headers, WINHTTP_ADDREQ_FLAG_ADD);
         WinHttpSendRequest(request.0, None, None, 0, 0, 0).map_err(|e| e.message())?;
         WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|e| e.message())?;
+        // リダイレクトのあとの URL も確かめる
+        let mut buf = vec![0u16; 4096];
+        let mut size = (buf.len() * 2) as u32;
+        if WinHttpQueryOption(request.0, WINHTTP_OPTION_URL, Some(buf.as_mut_ptr() as *mut _), &mut size).is_ok() {
+            let n = (size as usize / 2).min(buf.len());
+            let end = buf[..n].iter().position(|&c| c == 0).unwrap_or(n);
+            if !allowed_url(&String::from_utf16_lossy(&buf[..end])) {
+                return Err("リダイレクトの先が GitHub ではありません".into());
+            }
+        }
         let mut status = 0u32;
         let mut len = std::mem::size_of::<u32>() as u32;
         WinHttpQueryHeaders(
@@ -297,6 +365,42 @@ mod tests {
         assert_eq!(r.sha_url, "https://x/sha");
         assert_eq!(r.installer_name, "ExploLauncher-1.0.2-setup.exe");
         assert!(parse_release(br#"{ "tag_name": "v1", "assets": [] }"#).is_err());
+    }
+
+    #[test]
+    fn allows_only_github_over_https() {
+        assert!(allowed_url("https://api.github.com/repos/o/r/releases/latest"));
+        assert!(allowed_url("https://github.com/o/r/releases/download/v1/a.exe"));
+        assert!(allowed_url("https://objects.githubusercontent.com/x"));
+        assert!(allowed_url("https://release-assets.githubusercontent.com/x?y=1"));
+        assert!(!allowed_url("http://github.com/o/r"));
+        assert!(!allowed_url("https://github.com.evil.example/x"));
+        assert!(!allowed_url("https://evil.example/github.com"));
+        assert!(!allowed_url("https://user@github.com/x"));
+        assert!(!allowed_url("https://githubusercontent.com.evil.example/x"));
+        assert!(!allowed_url("file:///C:/x.exe"));
+        assert!(!allowed_url("C:\\x.exe"));
+        #[cfg(not(feature = "update-test"))]
+        assert!(!allowed_url("http://127.0.0.1:8765/latest.json"));
+    }
+
+    /// 本物の GitHub から、リダイレクト（release-assets.githubusercontent.com）を通って取れるか。
+    /// 通信するので普段は走らせない（`cargo test --release -- --ignored update::`）
+    #[test]
+    #[ignore]
+    fn downloads_from_github_release() {
+        let url = "https://github.com/West-MzkT2t9c/ExploLauncher-releases/releases/download/v1.0.1/ExploLauncher-1.0.1-setup.exe.sha256";
+        let body = http_get(url).unwrap();
+        assert!(parse_sha(&String::from_utf8_lossy(&body)).is_some());
+        let latest = parse_release(&http_get(LATEST_URL).unwrap()).unwrap();
+        assert!(allowed_url(&latest.installer_url) && allowed_url(&latest.page));
+    }
+
+    #[test]
+    fn random_names_differ() {
+        let (a, b) = (random_name(), random_name());
+        assert_eq!(a.len(), 32);
+        assert_ne!(a, b);
     }
 
     #[test]

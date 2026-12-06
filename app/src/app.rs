@@ -2087,7 +2087,8 @@ impl App {
             self.properties();
         } else if is(Key::F2) {
             self.rename_selected();
-        } else if is(Key::Delete) {
+        } else if !ctrl && !alt && is(Key::Delete) {
+            // Shift+Delete で完全に削除。Ctrl・Alt が付いているときは何もしない（誤って完全に削除しないように）
             self.delete(shift);
         } else if ctrl && shift && text.as_str().eq_ignore_ascii_case("n") {
             self.new_folder();
@@ -2097,9 +2098,14 @@ impl App {
             self.copy_to_clipboard(true);
         } else if ctrl && text.as_str().eq_ignore_ascii_case("v") {
             self.paste();
-        } else if ctrl && text.as_str().eq_ignore_ascii_case("z") {
-            self.undo();
-        } else if ctrl && text.as_str().eq_ignore_ascii_case("y") {
+        } else if ctrl && !alt && text.as_str().eq_ignore_ascii_case("z") {
+            // Ctrl+Shift+Z はやり直し（Ctrl+Y と同じ）
+            if shift {
+                self.redo();
+            } else {
+                self.undo();
+            }
+        } else if ctrl && !alt && !shift && text.as_str().eq_ignore_ascii_case("y") {
             self.redo();
         } else if is(Key::Return) {
             if let [i] = self.p(slot).model.selected_indices()[..] {

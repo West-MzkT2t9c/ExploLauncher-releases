@@ -162,7 +162,13 @@ impl PanelDropTarget {
         }
         let result = match zone {
             Zone::None => DROPEFFECT_NONE,
-            Zone::Favs => allowed_transfer(Transfer::Link, allowed).map(effect_of).unwrap_or(DROPEFFECT_NONE),
+            // お気に入りへの登録は元を動かさないので、リンクかコピーだけを返す（移動を返すと、移動だけを許す
+            // ドラッグ元が元のファイルを消すおそれがある。#39）
+            Zone::Favs => [Transfer::Link, Transfer::Copy]
+                .into_iter()
+                .find(|t| allowed.0 & effect_of(*t).0 != 0)
+                .map(effect_of)
+                .unwrap_or(DROPEFFECT_NONE),
             Zone::List | Zone::Tree => {
                 let paths = self.paths.borrow();
                 let dir = self.dest.borrow().clone();
@@ -340,7 +346,11 @@ impl IDropTarget_Impl for PanelDropTarget_Impl {
         }
         let paths = self.paths.borrow().clone();
         match self.zone.get() {
-            Zone::Favs => app::add_favorites_at(paths, self.row.get()),
+            Zone::Favs => {
+                if unsafe { *effect } != DROPEFFECT_NONE {
+                    app::add_favorites_at(paths, self.row.get());
+                }
+            }
             Zone::List | Zone::Tree => {
                 let dir = self.dest.borrow().clone();
                 let default = allowed_transfer(default_transfer(keys.0, &paths, &dir), allowed);

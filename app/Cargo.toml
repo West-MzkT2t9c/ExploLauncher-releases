@@ -1,6 +1,6 @@
 [package]
 name = "explolauncher"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 description = "ExploLauncher（Rust + Slint 版）。画面端から引き出すペイン型ファイラー"
 
@@ -8,6 +8,11 @@ description = "ExploLauncher（Rust + Slint 版）。画面端から引き出す
 [[bin]]
 name = "ExploLauncher"
 path = "src/main.rs"
+
+[features]
+# アップデートの試験用（環境変数 EXPLOLAUNCHER_UPDATE_URL で確認先を差し替え、http://127.0.0.1 も許す）。
+# 配布するビルドには付けない（tools/release.ps1 は付けない）
+update-test = []
 
 [build-dependencies]
 slint-build = "=1.19.1"

@@ -8,7 +8,10 @@
 
 #define AppName "ExploLauncher"
 #define AppExe "ExploLauncher.exe"
-#define AppSource "..\app\target\release\" + AppExe
+; 試験では /DAppSource=<exe のパス> で別にビルドした exe を入れられる
+#ifndef AppSource
+  #define AppSource "..\app\target\release\" + AppExe
+#endif
 ; 版は exe のバージョン情報（Cargo.toml の version）から取る
 #define AppVersion GetStringFileInfo(AppSource, "ProductVersion")
 ; 試験では /DAppIdValue=... で別の製品として入れる（本物のインストールの登録を書き換えないため）
